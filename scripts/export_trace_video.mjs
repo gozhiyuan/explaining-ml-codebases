@@ -23,7 +23,7 @@
  * exporter blocks every request that is not file:, data: or about:.
  */
 import { createRequire } from 'node:module';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -125,11 +125,21 @@ try {
       await page.evaluate(t => window.explainTrace.seek(t), i / fps);
       await page.locator('#scene').screenshot({ path: path.join(scratch, `frame-${String(i).padStart(6, '0')}.png`) });
     }
-    await mkdir(path.dirname(path.resolve(output)), { recursive: true });
-    // Local files only; refuse to overwrite an existing export.
-    await run('ffmpeg', ['-hide_banner', '-v', 'error', '-n', '-protocol_whitelist', 'file', '-framerate', String(fps),
-      '-i', path.join(scratch, 'frame-%06d.png'), '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264',
-      '-pix_fmt', 'yuv420p', '-movflags', '+faststart', path.resolve(output)]);
+    const final = path.resolve(output);
+    await mkdir(path.dirname(final), { recursive: true });
+    // Encode into a private folder beside the output, then publish with a link that
+    // fails if the name exists: no partial MP4 and no overwrite race.
+    const staging = await mkdtemp(path.join(path.dirname(final), '.export-'));
+    try {
+      const encoded = path.join(staging, 'video.mp4');
+      await run('ffmpeg', ['-hide_banner', '-v', 'error', '-n', '-protocol_whitelist', 'file', '-framerate', String(fps),
+        '-i', path.join(scratch, 'frame-%06d.png'), '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264',
+        '-pix_fmt', 'yuv420p', '-movflags', '+faststart', encoded]);
+      try { await link(encoded, final); }
+      catch (e) { throw e.code === 'EEXIST' ? new Error(`${output} appeared during the export; choose a new name`) : e; }
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
     console.log(`Wrote ${output}`);
   }
 } catch (e) {
