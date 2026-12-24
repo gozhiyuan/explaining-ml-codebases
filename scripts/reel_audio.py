@@ -11,6 +11,8 @@ Stdlib only; every external tool is optional and has a fallback.
 No engine needs an API key, an account or a network connection at synthesis
 time. Model weights are fetched only by fetch_kokoro.py with explicit opt-in.
 The agent cannot hear the result; `verify` checks levels and timing only.
+Outputs are never overwritten without --force. Exit codes: 0 success
+(including the silent fallback), 1 error or failed check, 2 usage error.
 """
 from __future__ import annotations
 
@@ -26,7 +28,8 @@ import wave
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from render_reel import ReelError, load, srt, timeline  # noqa: E402
+import fetch_kokoro  # noqa: E402
+from render_reel import ReelError, check_outputs, inside, load, publish, srt, timeline, write_output  # noqa: E402
 
 RATE = 24000
 LEAD = 0.15        # seconds of silence before each stage's narration
@@ -35,14 +38,16 @@ HONESTY = ('Audio honesty: I cannot listen to audio. These checks measure levels
            'Please play the video once and tell me what to fix.')
 
 KOKORO_RUNNER = r'''
-import sys, wave
+import json, sys, wave
 import numpy as np
 from kokoro_onnx import Kokoro
-model, voices, voice, lang, speed, text, out = sys.argv[1:8]
-samples, rate = Kokoro(model, voices).create(text, voice=voice, speed=float(speed), lang=lang)
-pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
-with wave.open(out, "wb") as w:
-    w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(pcm)
+model, voices, voice, lang, speed, jobs = sys.argv[1:7]
+engine = Kokoro(model, voices)  # one model load for every stage
+for text, out in json.loads(jobs):
+    samples, rate = engine.create(text, voice=voice, speed=float(speed), lang=lang)
+    pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(pcm)
 '''
 
 
@@ -53,18 +58,24 @@ def interpreter(python):
     return os.path.abspath(python) if os.sep in python else python
 
 
-def kokoro_files(model_dir):
+def kokoro_files(model_dir, variant):
+    """Return the verified (model, voices) paths of the pinned variant, or None if absent.
+
+    Present-but-wrong files raise: a tampered or foreign model is never loaded.
+    """
     if not model_dir:
         return None
-    model_dir = Path(model_dir)
-    models = sorted(model_dir.glob('kokoro-v*.onnx'))
-    voices = model_dir / 'voices-v1.0.bin'
-    return (models[0].absolute(), voices.absolute()) if models and voices.is_file() else None
+    names = fetch_kokoro.VARIANTS[variant]
+    paths = [Path(os.path.abspath(Path(model_dir) / n)) for n in names]
+    if not any(os.path.lexists(p) for p in paths):
+        return None
+    try:
+        return tuple(fetch_kokoro.verify(p, n) for p, n in zip(paths, names))
+    except fetch_kokoro.FetchError as exc:
+        raise ReelError(f'Kokoro {variant} files failed verification: {exc}') from exc
 
 
-def kokoro_ready(python, model_dir):
-    if not kokoro_files(model_dir):
-        return False
+def kokoro_importable(python):
     try:
         # -I and a neutral cwd: never import modules planted in the current folder.
         return subprocess.run([interpreter(python), '-I', '-c', 'import kokoro_onnx'], capture_output=True,
@@ -77,33 +88,50 @@ def say_ready():
     return sys.platform == 'darwin' and shutil.which('say') is not None
 
 
-def pick_engine(requested, python, model_dir):
-    if requested == 'auto':
-        if kokoro_ready(python, model_dir):
-            return 'kokoro'
-        return 'say' if say_ready() else 'none'
-    if requested == 'kokoro' and not kokoro_ready(python, model_dir):
-        raise ReelError('kokoro needs --kokoro-dir with kokoro-v1.0*.onnx and voices-v1.0.bin (see fetch_kokoro.py) '
+def pick_engine(args):
+    """Return (engine, kokoro_paths). Kokoro files are verified before use."""
+    files = kokoro_files(args.kokoro_dir, args.kokoro_variant) if args.engine in ('auto', 'kokoro') else None
+    if args.engine in ('auto', 'kokoro') and files and kokoro_importable(args.python):
+        return 'kokoro', files
+    if args.engine == 'kokoro':
+        raise ReelError(f'kokoro needs --kokoro-dir with the pinned {args.kokoro_variant} files (see fetch_kokoro.py) '
                         'and a --python that can import kokoro_onnx')
-    if requested == 'say' and not say_ready():
+    if args.engine == 'say' and not say_ready():
         raise ReelError('the say engine needs macOS `say`; use --engine auto or none')
-    return requested
+    if args.engine == 'auto':
+        return ('say' if say_ready() else 'none'), None
+    return args.engine, None
 
 
-def synth(engine, text, out, args, workdir):
+def say_text(text):
+    """Break up [[ ]] so `say` reads narration instead of running embedded speech commands."""
+    return re.sub(r'\](?=\])', '] ', re.sub(r'\[(?=\[)', '[ ', text))
+
+
+def synth(engine, jobs, args, files, workdir):
+    """Write one WAV per (text, path) job."""
     if engine == 'say':
-        script = Path(workdir) / 'text.txt'
-        script.write_text(text)
-        cmd = ['say', '-f', str(script), '-o', str(out), '--file-format=WAVE', f'--data-format=LEI16@{RATE}']
-        if args.voice:
-            cmd[1:1] = ['-v', args.voice]
+        for i, (text, out) in enumerate(jobs):
+            script = Path(workdir) / f'text-{i}.txt'
+            script.write_text(say_text(text))
+            cmd = ['say', '-f', str(script), '-o', str(out), '--file-format=WAVE', f'--data-format=LEI16@{RATE}']
+            if args.voice:
+                cmd[1:1] = ['-v', args.voice]
+            run_engine(engine, cmd, workdir)
     else:
-        model, voices = kokoro_files(args.kokoro_dir)
-        cmd = [interpreter(args.python), '-I', '-c', KOKORO_RUNNER, str(model), str(voices), args.voice or 'af_heart',
-               args.lang, str(args.speed), text, str(out)]
-    done = subprocess.run(cmd, capture_output=True, text=True, timeout=300, cwd=workdir)
-    if done.returncode or not Path(out).is_file():
-        raise ReelError(f'{engine} failed: {done.stderr.strip()[-400:] or "no audio written"}')
+        model, voices = files
+        run_engine(engine, [interpreter(args.python), '-I', '-c', KOKORO_RUNNER, str(model), str(voices),
+                            args.voice or 'af_heart', args.lang, str(args.speed), json.dumps([[t, str(o)] for t, o in jobs])],
+                   workdir, timeout=300 + 60 * len(jobs))
+    for _, out in jobs:
+        if not Path(out).is_file():
+            raise ReelError(f'{engine} wrote no audio for {Path(out).name}')
+
+
+def run_engine(engine, cmd, workdir, timeout=300):
+    done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=workdir)
+    if done.returncode:
+        raise ReelError(f'{engine} failed: {done.stderr.strip()[-400:] or f"exit {done.returncode}"}')
 
 
 def read_wav(path):
@@ -136,21 +164,28 @@ def assemble(segments, total, rate, out):
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(bytes(track))
 
 
+def temp_beside(out, suffix):
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=out.parent, prefix='.' + out.name + '.', suffix=suffix)
+    os.close(fd)
+    return tmp
+
+
 def tts(args):
     spec = load(args.spec)
-    engine = pick_engine(args.engine, args.python, args.kokoro_dir)
+    check_outputs([args.out, args.cues, args.srt], [args.spec], args.force)
+    engine, files = pick_engine(args)
     if engine == 'none':
         print('No offline TTS engine available. Fallback: deliver the silent MP4 (or HTML player) with the .srt '
               'subtitles or --captions burned in. Optional engines: Kokoro ONNX via fetch_kokoro.py, or macOS say.')
         return 0
-    for target in (args.out, args.cues):
-        if target.exists():
-            raise ReelError(f'{target} exists; choose a new name')
     cues, segments = [], []
+    windows = timeline(spec)
     with tempfile.TemporaryDirectory(prefix='reel-tts-') as tmp:
-        for i, (start, end, stage) in enumerate(timeline(spec)):
-            wav = Path(tmp).absolute() / f'{i:02d}.wav'
-            synth(engine, stage['narration'], wav, args, tmp)
+        jobs = [(stage['narration'], Path(tmp).absolute() / f'{i:02d}.wav') for i, (_, _, stage) in enumerate(windows)]
+        synth(engine, jobs, args, files, tmp)
+        for (start, end, stage), (_, wav) in zip(windows, jobs):
             rate, pcm = read_wav(wav)
             if rate != RATE:
                 raise ReelError(f'{engine} wrote {rate} Hz; expected {RATE} Hz')
@@ -161,12 +196,18 @@ def tts(args):
             segments.append((start + LEAD, pcm))
             cues.append({'stage': stage['id'], 'stage_start': start, 'stage_end': end,
                          'speech_start': round(start + LEAD, 3), 'speech_end': round(start + LEAD + speech, 3)})
-        total = timeline(spec)[-1][1]
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        assemble(segments, total, RATE, args.out)
-    args.cues.write_text(json.dumps({'engine': engine, 'voice': args.voice or ('af_heart' if engine == 'kokoro' else 'system default'), 'duration': total, 'cues': cues}, indent=2) + '\n')
+        total = windows[-1][1]
+        subtitles = srt(spec, [(c['speech_start'], c['speech_end']) for c in cues]) if args.srt else None
+        wav_tmp = temp_beside(args.out, '.wav')
+        assemble(segments, total, RATE, wav_tmp)
+        publish(wav_tmp, args.out, args.force)
+    voice = args.voice or ('af_heart' if engine == 'kokoro' else 'system default')
+    meta = {'engine': engine, 'voice': voice, 'duration': total, 'cues': cues}
+    if engine == 'kokoro':
+        meta['kokoro'] = {'release': fetch_kokoro.RELEASE, 'variant': args.kokoro_variant}
+    write_output(args.cues, json.dumps(meta, indent=2) + '\n', args.force)
     if args.srt:
-        args.srt.write_text(srt(spec, [(c['speech_start'], c['speech_end']) for c in cues]))
+        write_output(args.srt, subtitles, args.force)
     print(f'wrote {args.out} ({engine}, {total:g}s) and {args.cues}' + (f' and {args.srt}' if args.srt else ''))
     print(HONESTY)
     return 0
@@ -174,24 +215,37 @@ def tts(args):
 
 # -------------------------------------------------------------------- mux
 
+def local(path):
+    """Absolute local path for FFmpeg: never a URL or protocol string."""
+    return 'file:' + os.path.abspath(path)
+
+
 def mux_command(video, audio, out, subtitles=None):
-    cmd = ['ffmpeg', '-v', 'error', '-n', '-i', str(video), '-i', str(audio)]
+    only_files = ['-protocol_whitelist', 'file']
+    cmd = ['ffmpeg', '-hide_banner', '-v', 'error', '-y', *only_files, '-i', local(video), *only_files, '-i', local(audio)]
     if subtitles:
-        cmd += ['-i', str(subtitles)]
+        cmd += [*only_files, '-i', local(subtitles)]
     cmd += ['-map', '0:v:0', '-map', '1:a:0']
     if subtitles:
         cmd += ['-map', '2:s:0', '-c:s', 'mov_text', '-metadata:s:s:0', 'language=eng']
-    return cmd + ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', str(out)]
+    return cmd + ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', '-f', 'mp4', local(out)]
 
 
 def mux(args):
     if not shutil.which('ffmpeg'):
         raise ReelError('FFmpeg is not available. Fallback: deliver the silent MP4 or HTML player with narration.wav and the .srt')
-    if args.out.exists() or args.out.suffix.lower() != '.mp4':
-        raise ReelError('output must be a new .mp4')
-    done = subprocess.run(mux_command(args.video, args.audio, args.out, args.srt), capture_output=True, text=True)
-    if done.returncode:
-        raise ReelError(f'ffmpeg failed: {done.stderr.strip()[-400:]}')
+    if args.out.suffix.lower() != '.mp4':
+        raise ReelError('output must be an .mp4 file')
+    check_outputs([args.out], [args.video, args.audio, args.srt], args.force)
+    tmp = temp_beside(args.out, '.mp4')  # ffmpeg writes here (-y), then it is published without overwriting
+    try:
+        done = subprocess.run(mux_command(args.video, args.audio, tmp, args.srt), capture_output=True, text=True)
+        if done.returncode:
+            raise ReelError(f'ffmpeg failed: {done.stderr.strip()[-400:]}')
+        publish(tmp, args.out, args.force)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
     print(f'wrote {args.out}; run `verify` next')
     return 0
 
@@ -242,8 +296,9 @@ def judge(duration, video_duration, mean, peak, onsets, cues, tolerance):
 
 
 def probe(path):
-    done = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,codec_name,duration:format=duration',
-                           '-of', 'json', str(path)], capture_output=True, text=True)
+    done = subprocess.run(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file', '-show_entries',
+                           'stream=codec_type,codec_name,duration:format=duration', '-of', 'json', local(path)],
+                          capture_output=True, text=True)
     if done.returncode:
         raise ReelError(f'ffprobe failed: {done.stderr.strip()[-300:]}')
     info = json.loads(done.stdout)
@@ -251,15 +306,17 @@ def probe(path):
 
 
 def verify(args):
+    check_outputs([args.json], [args.media, args.cues], args.force)
     if not (shutil.which('ffmpeg') and shutil.which('ffprobe')):
         raise ReelError('FFmpeg/ffprobe are not available; audio levels and cue timing remain unverified')
     duration, streams = probe(args.media)
     kinds = [s['codec_type'] for s in streams]
     if 'audio' not in kinds:
         raise ReelError('no audio stream; a silent reel needs no audio check (deliver it with subtitles)')
-    vols = subprocess.run(['ffmpeg', '-hide_banner', '-nostats', '-i', str(args.media), '-map', '0:a:0',
+    source = ['-protocol_whitelist', 'file', '-i', local(args.media)]
+    vols = subprocess.run(['ffmpeg', '-hide_banner', '-nostats', *source, '-map', '0:a:0',
                            '-af', 'volumedetect', '-f', 'null', '-'], capture_output=True, text=True).stderr
-    sil = subprocess.run(['ffmpeg', '-hide_banner', '-nostats', '-i', str(args.media), '-map', '0:a:0',
+    sil = subprocess.run(['ffmpeg', '-hide_banner', '-nostats', *source, '-map', '0:a:0',
                           '-af', f'silencedetect=noise={args.noise}dB:d={args.min_silence}', '-f', 'null', '-'],
                          capture_output=True, text=True).stderr
     mean, peak = parse_volume(vols)
@@ -272,7 +329,7 @@ def verify(args):
               'max_volume_db': peak, 'speech_onsets': onsets, 'cues': results, 'problems': problems,
               'audio_honesty': HONESTY}
     if args.json:
-        args.json.write_text(json.dumps(report, indent=2) + '\n')
+        write_output(args.json, json.dumps(report, indent=2) + '\n', args.force)
     print(f'{report["media"]}: {duration:.2f}s, streams {kinds}, mean {mean:.1f} dB, peak {peak:.1f} dB, '
           f'{sum(r["ok"] for r in results)}/{len(results)} cues aligned')
     for p in problems:
@@ -292,6 +349,8 @@ def main(argv=None):
     t.add_argument('--engine', choices=['auto', 'kokoro', 'say', 'none'], default='auto')
     t.add_argument('--voice', help='kokoro voice (default af_heart) or a `say -v` voice')
     t.add_argument('--kokoro-dir', type=Path, help='folder from fetch_kokoro.py')
+    t.add_argument('--kokoro-variant', choices=sorted(fetch_kokoro.VARIANTS), default='int8',
+                   help='pinned model variant to verify and load (default int8)')
     t.add_argument('--python', default=sys.executable, help='Python environment that has kokoro-onnx')
     t.add_argument('--lang', default='en-us')
     t.add_argument('--speed', type=float, default=1.0)
@@ -300,6 +359,9 @@ def main(argv=None):
     m.add_argument('--audio', type=Path, required=True)
     m.add_argument('--srt', type=Path)
     m.add_argument('-o', '--out', type=Path, required=True)
+    for cmd in (t, m):
+        cmd.add_argument('--repo', type=Path, help='target repo: refuse output inside it')
+        cmd.add_argument('--allow-repo-output', action='store_true')
     v = sub.add_parser('verify', help='check audio levels and cue onsets')
     v.add_argument('media', type=Path)
     v.add_argument('--cues', type=Path, help='speech timing JSON written by tts')
@@ -307,15 +369,22 @@ def main(argv=None):
     v.add_argument('--tolerance', type=float, default=0.35)
     v.add_argument('--noise', type=float, default=-40.0)
     v.add_argument('--min-silence', type=float, default=0.12)
+    for cmd in (t, m, v):
+        cmd.add_argument('--force', action='store_true', help='replace existing output files')
     args = ap.parse_args(argv)
     try:
         if args.cmd == 'tts':
             args.cues = args.cues or args.out.with_suffix('.cues.json')
+        if args.cmd in ('tts', 'mux') and args.repo and not args.allow_repo_output:
+            for target in filter(None, (args.out, getattr(args, 'cues', None), args.srt if args.cmd == 'tts' else None)):
+                if inside(target, args.repo):
+                    raise ReelError(f'{target} is inside the target repo; write review output to a temp or explicit folder')
+        if args.cmd == 'tts':
             return tts(args)
         return mux(args) if args.cmd == 'mux' else verify(args)
-    except (ReelError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+    except (ReelError, fetch_kokoro.FetchError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f'ERROR {exc}', file=sys.stderr)
-        return 2
+        return 1
 
 
 if __name__ == '__main__':

@@ -6,6 +6,7 @@ thewh1teagle/kokoro-onnx (no account, token or Hugging Face login). Each file
 is verified against a pinned SHA-256 before it is moved into place; a
 mismatch deletes the partial download. Without --yes-download the script only
 prints what it would fetch and exits 2.
+Exit codes: 0 success, 1 error, 2 usage error or no download consent.
 
 Weights: Kokoro-82M (Apache-2.0). Runtime wrapper: kokoro-onnx (MIT), installed
 separately in its own environment: pip install 'kokoro-onnx==0.6.1' (Python 3.10-3.13).
@@ -14,7 +15,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
+import stat
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -40,31 +44,61 @@ def sha256(path):
     return h.hexdigest()
 
 
-def fetch(name, dest, opener=urllib.request.urlopen):
-    """Download one pinned file into dest; return 'kept' or 'downloaded'."""
+def verify(path, name):
+    """Raise FetchError unless path is a regular file (not a link) with the pinned size and SHA-256."""
     size, digest = FILES[name]
-    target = Path(dest) / name
-    if target.exists():
-        if sha256(target) == digest:
-            return 'kept'
-        raise FetchError(f'{target} exists with a different checksum; move it away first')
-    part = target.with_name(name + '.part')
-    h = hashlib.sha256()
     try:
-        with opener(BASE + name, timeout=60) as response, open(part, 'wb') as out:
+        st = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise FetchError(f'{path} is missing; run fetch_kokoro.py --yes-download') from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise FetchError(f'{path} is not a regular file (symlinks are refused)')
+    if st.st_size != size:
+        raise FetchError(f'{path} is {st.st_size} bytes, pinned size is {size}')
+    if sha256(path) != digest:
+        raise FetchError(f'{path} does not match its pinned SHA-256; delete it and download again')
+    return Path(path)
+
+
+def fetch(name, dest, opener=urllib.request.urlopen):
+    """Download one pinned file into dest; return 'kept' or 'downloaded'.
+
+    Streams into a unique, exclusively created temp file, stops past the
+    pinned size, verifies size and SHA-256, then publishes with a hard link
+    that fails rather than replace anything that appeared meanwhile.
+    """
+    size, digest = FILES[name]
+    dest = Path(dest)
+    if dest.is_symlink() or not dest.is_dir():
+        raise FetchError(f'{dest} must be a real directory')
+    target = dest / name
+    if os.path.lexists(target):
+        verify(target, name)
+        return 'kept'
+    fd, part = tempfile.mkstemp(dir=dest, prefix=f'.{name}.', suffix='.part')
+    try:
+        h, written = hashlib.sha256(), 0
+        with os.fdopen(fd, 'wb') as out, opener(BASE + name, timeout=60) as response:
             for chunk in iter(lambda: response.read(1 << 20), b''):
+                written += len(chunk)
+                if written > size:
+                    raise FetchError(f'{name}: more than the pinned {size} bytes; download removed')
                 h.update(chunk)
                 out.write(chunk)
+        if written != size:
+            raise FetchError(f'{name}: size {written} does not match pinned {size}; download removed')
         if h.hexdigest() != digest:
             raise FetchError(f'{name}: SHA-256 {h.hexdigest()} does not match pinned {digest}; download removed')
-        if part.stat().st_size != size:
-            raise FetchError(f'{name}: size {part.stat().st_size} does not match pinned {size}; download removed')
-        part.replace(target)
+        try:
+            os.link(part, target)
+        except FileExistsError:
+            verify(target, name)  # another run published first
+            return 'kept'
         return 'downloaded'
     except OSError as exc:
         raise FetchError(f'{name}: download failed: {exc}') from exc
     finally:
-        part.unlink(missing_ok=True)
+        os.unlink(part)
 
 
 def main(argv=None, opener=urllib.request.urlopen):
