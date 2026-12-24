@@ -49,14 +49,18 @@ class ReelError(ValueError):
 GIT_ENV = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'}
 
 
-def git(repo, *args):
+SAFE_GIT = ['-c', 'core.fsmonitor=false', '-c', 'diff.external=']
+
+
+def git(repo, *args, overrides=()):
     """Run a read-only git query; raise ReelError when it cannot answer.
 
-    Optional locks are off so `status` does not refresh the index, and the
-    fsmonitor hook is disabled so no external helper runs.
+    Optional locks are off so `status` does not refresh the index; fsmonitor,
+    external diff tools and (in repo_state) filter drivers are disabled so no
+    repo-configured helper runs. These read-only commands run no hooks.
     """
     try:
-        done = subprocess.run(['git', '-c', 'core.fsmonitor=false', '-C', str(repo), *args], capture_output=True,
+        done = subprocess.run(['git', *SAFE_GIT, *overrides, '-C', str(repo), *args], capture_output=True,
                               timeout=120, env=dict(os.environ, **GIT_ENV))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ReelError(f'git {args[0]} failed: {exc}') from exc
@@ -72,13 +76,44 @@ def is_git_repo(repo):
         return False
 
 
+def no_filters(repo):
+    """-c overrides that blank every configured clean/smudge/process filter command."""
+    try:
+        listed = git(repo, 'config', '--get-regexp', r'^filter\..*\.(clean|smudge|process|required)$')
+    except ReelError:
+        return []  # exit 1: no filters configured
+    out = []
+    for line in listed.decode(errors='replace').splitlines():
+        key = line.split(' ', 1)[0]
+        out += ['-c', f'{key}=false' if key.endswith('.required') else f'{key}=']
+    return out
+
+
+def git_dir_digest(repo, h):
+    """Add the repo's own config, info/ and hooks/ (contents and modes) to the digest."""
+    for name in ('config', 'config.worktree', 'info', 'hooks'):
+        root = Path(os.fsdecode(git(repo, 'rev-parse', '--git-path', name).strip()))
+        root = root if root.is_absolute() else Path(repo) / root
+        files = sorted(root.rglob('*')) if root.is_dir() else [root]
+        for f in files:
+            try:
+                st = os.lstat(f)
+                h.update(f'{name}:{f.name}:{st.st_mode}:{st.st_size}\0'.encode())
+                if f.is_file() and not f.is_symlink():
+                    h.update(hashlib.sha256(f.read_bytes()).digest())
+            except OSError:
+                h.update(f'{name}:{f.name}:missing\0'.encode())
+
+
 def repo_state(repo):
-    """Fingerprint HEAD, refs, status, tracked diff and every untracked or ignored file."""
+    """Fingerprint HEAD, refs, status, tracked diff, git config/hooks and every untracked or ignored file."""
+    filters = no_filters(repo)
     head = git(repo, 'rev-parse', '--verify', 'HEAD').strip().decode()
     refs = git(repo, 'for-each-ref', '--format=%(refname) %(objectname)')
-    status = git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching')
-    diff = git(repo, 'diff', 'HEAD', '--binary')
+    status = git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching', overrides=filters)
+    diff = git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', overrides=filters)
     h = hashlib.sha256(b'\0'.join([head.encode(), refs, status, diff]))
+    git_dir_digest(repo, h)
     for rel in sorted(filter(None, git(repo, 'ls-files', '-z', '--others').split(b'\0'))):
         try:
             st = os.lstat(os.path.join(os.fsdecode(repo), os.fsdecode(rel)))
@@ -144,21 +179,47 @@ def write_output(out, data, force=False):
 
 # ---------------------------------------------------------------- capture
 
+def copy_entry(src, dst, repo, dest, skipped):
+    """Copy one file or link. Links into the repo are re-pointed into the copy;
+    links leading outside it are left out (the runner could write through them)."""
+    if src.is_symlink():
+        target = src.resolve()
+        if not inside(target, repo):
+            skipped.append(str(src.relative_to(repo)))
+            return
+        os.symlink(os.path.relpath(Path(dest) / target.relative_to(repo), dst.parent), dst)
+    else:
+        shutil.copy2(src, dst)
+
+
 def scratch_copy(repo, dest, git_repo):
     """Copy the working tree (tracked files with local edits, plus untracked
-    files that are not ignored) into dest. The original .git is not copied."""
-    if not git_repo:
-        shutil.copytree(repo, dest, symlinks=True, dirs_exist_ok=True)
-        return
-    for rel in filter(None, git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard').split(b'\0')):
-        src, dst = Path(os.fsdecode(repo)) / os.fsdecode(rel), Path(dest) / os.fsdecode(rel)
+    files that are not ignored) into dest. The original .git is not copied.
+    Returns the links that were left out because they point outside the repo."""
+    skipped = []
+    if git_repo:
+        listed = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard').split(b'\0')
+        entries = [Path(os.fsdecode(r)) for r in listed if r]
+    else:
+        entries = [Path(os.path.relpath(Path(d) / n, repo)) for d, dirs, files in os.walk(repo)
+                   for n in files + [x for x in dirs if (Path(d) / x).is_symlink()]]
+    for rel in entries:
+        src = repo / rel
         if not os.path.lexists(src):
             continue  # deleted in the working tree
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if src.is_dir() and not src.is_symlink():
-            shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns('.git'))
-        else:
-            shutil.copy2(src, dst, follow_symlinks=False)
+        if src.is_dir() and not src.is_symlink():  # e.g. a submodule
+            for d, dirs, files in os.walk(src):
+                dirs[:] = [x for x in dirs if x != '.git']
+                for n in files + [x for x in dirs if (Path(d) / x).is_symlink()]:
+                    sub = Path(d) / n
+                    out = Path(dest) / sub.relative_to(repo)
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    copy_entry(sub, out, repo, dest, skipped)
+            continue
+        out = Path(dest) / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        copy_entry(src, out, repo, dest, skipped)
+    return skipped
 
 
 def capture(repo, command, out, timeout, in_place=False, allow_non_git=False, force=False):
@@ -173,11 +234,11 @@ def capture(repo, command, out, timeout, in_place=False, allow_non_git=False, fo
     before = repo_state(repo) if git_repo else None
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     with tempfile.TemporaryDirectory(prefix='reel-capture-') as tmp:
-        workdir = repo
+        workdir, skipped = repo, []
         if not in_place:
             workdir = Path(tmp) / repo.name
             workdir.mkdir()
-            scratch_copy(repo, workdir, git_repo)
+            skipped = scratch_copy(repo, workdir, git_repo)
         try:
             done = subprocess.run(command, cwd=workdir, capture_output=True, text=True, timeout=timeout, env=env)
         except subprocess.TimeoutExpired as exc:
@@ -195,6 +256,7 @@ def capture(repo, command, out, timeout, in_place=False, allow_non_git=False, fo
         'stdout': done.stdout,
         'stderr_tail': done.stderr[-2000:],
         'repo_unchanged': None if before is None else before['digest'] == after['digest'],
+        'links_left_out': skipped,
     }
     write_output(out, json.dumps(record, indent=2, ensure_ascii=False) + '\n', force)
     problems, notes = [], []
@@ -206,6 +268,8 @@ def capture(repo, command, out, timeout, in_place=False, allow_non_git=False, fo
             changed.insert(0, f'HEAD moved {before["head"][:12]} -> {after["head"][:12]}')
         problems.append('the original checkout changed during the run: ' +
                         '; '.join(changed[:5] or ['file contents, refs or ignored files differ']))
+    if skipped:
+        notes.append(f'left out {len(skipped)} link(s) pointing outside the repo: ' + ', '.join(skipped[:5]))
     if before is None:
         notes.append('not a git checkout: whether the repo changed was NOT verified')
     return record, problems, notes

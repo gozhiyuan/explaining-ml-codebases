@@ -171,6 +171,40 @@ class Capture(ReelFixture):
         self.assertIn('HEAD moved', result.stderr)
         self.assertFalse(json.loads((self.out / 'head.json').read_text())['repo_unchanged'])
 
+    def test_links_out_of_the_repo_are_left_out_and_inner_links_stay_inside_the_copy(self):
+        outside = self.root / 'outside.txt'
+        outside.write_text('outside')
+        (self.repo / 'out-link').symlink_to(outside)
+        (self.repo / 'in-link').symlink_to(self.repo / 'toypipe' / 'pipeline.py')
+        self.git('add', 'out-link', 'in-link')
+        self.git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'links')
+        probe = ('import os\nprint(os.path.lexists("out-link"))\n'
+                 'print(os.path.realpath("in-link") == os.path.realpath("toypipe/pipeline.py"))\n'
+                 'open("in-link", "a").write("# copy only\\n")\n')
+        result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.out / 'capture.json',
+                             '--', sys.executable, '-c', probe)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('left out 1 link', result.stderr)
+        cap = json.loads((self.out / 'capture.json').read_text())
+        self.assertEqual(cap['stdout'].split(), ['False', 'True'])
+        self.assertEqual(cap['links_left_out'], ['out-link'])
+        self.assertEqual((self.repo / 'toypipe' / 'pipeline.py').read_text(), PIPELINE)
+        self.assertEqual(outside.read_text(), 'outside')
+
+    def test_fingerprint_runs_no_repo_configured_filters_and_sees_hook_changes(self):
+        marker = self.root / 'filter-ran'
+        self.git('config', 'filter.mark.clean', f'touch {marker}; cat')
+        self.git('config', 'diff.external', f'touch {marker}')
+        (self.repo / '.gitattributes').write_text('*.py filter=mark\n')
+        (self.repo / 'toypipe' / 'pipeline.py').write_text(PIPELINE + '# edit\n')
+        render_reel.repo_state(self.repo)
+        self.assertFalse(marker.exists())
+        hook = ['-c', 'import pathlib; p = pathlib.Path(".git/hooks/post-commit"); p.write_text("#!/bin/sh\\n"); p.chmod(0o755)']
+        result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.out / 'hook.json', '--in-place',
+                             '--', sys.executable, *hook)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('original checkout changed', result.stderr)
+
     def test_capture_refuses_output_inside_repo(self):
         result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.repo / 'cap.json',
                              '--', sys.executable, '-c', 'print(1)')
