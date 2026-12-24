@@ -11,6 +11,8 @@ moves through the target repo's pipeline stages. See video-explainer-guide.md.
 
 The player exposes the same window.explainTrace API as render_trace.py, so
 export_trace_video.mjs can save storyboard stills or an MP4 from it.
+Outputs are never overwritten without --force. Exit codes: 0 success,
+1 error or failed check, 2 usage error.
 """
 from __future__ import annotations
 
@@ -21,8 +23,10 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 WIDTH, HEIGHT = 1280, 720
@@ -32,6 +36,7 @@ NAME_CHARS = 28
 ROLE_CHARS = 120
 MAX_STAGES = 8
 MAX_LINES = 9           # code lines; before/after lines each
+MIN_STAGE_SECONDS = 1.5
 WORDS_PER_SECOND = 2.7  # ~160 words per minute; faster narration is hard to follow
 LIGATURE_PRONE = ('->', '=>', '!=', '==', '<=', '>=', '?:', '::', '//', '...', '**', '<-', '|>', '&&', '||', 'fi', 'fl')
 STAGE_MARK = re.compile(r'^== stage: (\S+) ==$', re.M)
@@ -41,21 +46,46 @@ class ReelError(ValueError):
     pass
 
 
+GIT_ENV = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'}
+
+
 def git(repo, *args):
-    """Run git read-only; None when the folder is not a repository."""
+    """Run a read-only git query; raise ReelError when it cannot answer.
+
+    Optional locks are off so `status` does not refresh the index, and the
+    fsmonitor hook is disabled so no external helper runs.
+    """
     try:
-        done = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return done.stdout if done.returncode == 0 else None
+        done = subprocess.run(['git', '-c', 'core.fsmonitor=false', '-C', str(repo), *args], capture_output=True,
+                              timeout=120, env=dict(os.environ, **GIT_ENV))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ReelError(f'git {args[0]} failed: {exc}') from exc
+    if done.returncode:
+        raise ReelError(f'git {args[0]} failed: {done.stderr.decode(errors="replace").strip()[-300:]}')
+    return done.stdout
+
+
+def is_git_repo(repo):
+    try:
+        return git(repo, 'rev-parse', '--is-inside-work-tree').strip() == b'true'
+    except ReelError:
+        return False
 
 
 def repo_state(repo):
-    status = git(repo, 'status', '--porcelain=v1', '--untracked-files=all')
+    """Fingerprint HEAD, refs, status, tracked diff and every untracked or ignored file."""
+    head = git(repo, 'rev-parse', '--verify', 'HEAD').strip().decode()
+    refs = git(repo, 'for-each-ref', '--format=%(refname) %(objectname)')
+    status = git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching')
     diff = git(repo, 'diff', 'HEAD', '--binary')
-    if status is None:
-        return None
-    return hashlib.sha256((status + '\0' + (diff or '')).encode()).hexdigest(), status
+    h = hashlib.sha256(b'\0'.join([head.encode(), refs, status, diff]))
+    for rel in sorted(filter(None, git(repo, 'ls-files', '-z', '--others').split(b'\0'))):
+        try:
+            st = os.lstat(os.path.join(os.fsdecode(repo), os.fsdecode(rel)))
+            h.update(rel + f'\0{st.st_size}:{st.st_mtime_ns}:{st.st_mode}\0'.encode())
+        except OSError:
+            h.update(rel + b'\0missing\0')
+    return {'head': head, 'digest': h.hexdigest(), 'status': status.decode(errors='replace').split('\0')}
 
 
 def inside(path, folder):
@@ -63,39 +93,122 @@ def inside(path, folder):
     return path == folder or folder in path.parents
 
 
+# ---------------------------------------------------------------- outputs
+
+def check_outputs(outputs, inputs=(), force=False):
+    """Refuse aliased outputs, outputs that are inputs, and existing files unless forced."""
+    seen = {}
+    ins = {Path(p).resolve() for p in inputs if p}
+    for out in filter(None, outputs):
+        real = Path(out).resolve()
+        if real in seen:
+            raise ReelError(f'{out} and {seen[real]} are the same file; give each output its own name')
+        if real in ins:
+            raise ReelError(f'{out} is also an input; choose a new output name')
+        if os.path.lexists(out):
+            if not force:
+                raise ReelError(f'{out} exists; choose a new name or pass --force')
+            if Path(out).is_symlink() or not Path(out).is_file():
+                raise ReelError(f'{out} is not a regular file; refusing to replace it')
+        seen[real] = out
+
+
+def publish(tmp, out, force=False):
+    """Move a finished temp file into place without writing through links.
+
+    Without force the final link fails if anything appeared at `out`; with
+    force the directory entry is replaced, so a hard-linked file elsewhere
+    keeps its old content.
+    """
+    try:
+        if force:
+            os.replace(tmp, out)
+        else:
+            os.link(tmp, out)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def write_output(out, data, force=False):
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=out.parent, prefix='.' + out.name + '.', suffix='.tmp')
+    with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+        f.write(data)
+    try:
+        publish(tmp, out, force)
+    except FileExistsError as exc:
+        raise ReelError(f'{out} appeared while writing; choose a new name or pass --force') from exc
+
+
 # ---------------------------------------------------------------- capture
 
-def capture(repo, command, out, timeout):
+def scratch_copy(repo, dest, git_repo):
+    """Copy the working tree (tracked files with local edits, plus untracked
+    files that are not ignored) into dest. The original .git is not copied."""
+    if not git_repo:
+        shutil.copytree(repo, dest, symlinks=True, dirs_exist_ok=True)
+        return
+    for rel in filter(None, git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard').split(b'\0')):
+        src, dst = Path(os.fsdecode(repo)) / os.fsdecode(rel), Path(dest) / os.fsdecode(rel)
+        if not os.path.lexists(src):
+            continue  # deleted in the working tree
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir() and not src.is_symlink():
+            shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns('.git'))
+        else:
+            shutil.copy2(src, dst, follow_symlinks=False)
+
+
+def capture(repo, command, out, timeout, in_place=False, allow_non_git=False, force=False):
+    repo = Path(repo).resolve()
     if inside(out, repo):
         raise ReelError('write the capture outside the target repo; this mode must not change it')
-    before = repo_state(repo)
+    check_outputs([out], force=force)
+    git_repo = is_git_repo(repo)
+    if not git_repo and not allow_non_git:
+        raise ReelError(f'{repo} is not a git checkout, so "nothing changed" cannot be verified; '
+                        'pass --allow-non-git to run anyway without that claim')
+    before = repo_state(repo) if git_repo else None
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
-    try:
-        done = subprocess.run(command, cwd=repo, capture_output=True, text=True, timeout=timeout, env=env)
-    except subprocess.TimeoutExpired as exc:
-        raise ReelError(f'command timed out after {timeout}s') from exc
-    except OSError as exc:
-        raise ReelError(f'could not run {command[0]}: {exc}') from exc
-    after = repo_state(repo)
+    with tempfile.TemporaryDirectory(prefix='reel-capture-') as tmp:
+        workdir = repo
+        if not in_place:
+            workdir = Path(tmp) / repo.name
+            workdir.mkdir()
+            scratch_copy(repo, workdir, git_repo)
+        try:
+            done = subprocess.run(command, cwd=workdir, capture_output=True, text=True, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired as exc:
+            raise ReelError(f'command timed out after {timeout}s') from exc
+        except OSError as exc:
+            raise ReelError(f'could not run {command[0]}: {exc}') from exc
+    after = repo_state(repo) if git_repo else None
     record = {
         'schema': 'reel-capture/1',
         'command': command,
-        'repo': Path(repo).resolve().name,
-        'commit': (git(repo, 'rev-parse', 'HEAD') or '').strip() or None,
+        'repo': repo.name,
+        'commit': before['head'] if before else None,
+        'ran_in': 'original checkout' if in_place else 'scratch copy of the working tree',
         'returncode': done.returncode,
         'stdout': done.stdout,
         'stderr_tail': done.stderr[-2000:],
-        'repo_unchanged': None if before is None else before[0] == after[0],
+        'repo_unchanged': None if before is None else before['digest'] == after['digest'],
     }
-    Path(out).parent.mkdir(parents=True, exist_ok=True)
-    Path(out).write_text(json.dumps(record, indent=2, ensure_ascii=False) + '\n')
-    problems = []
+    write_output(out, json.dumps(record, indent=2, ensure_ascii=False) + '\n', force)
+    problems, notes = [], []
     if done.returncode:
         problems.append(f'command exited {done.returncode}; see stderr_tail in {out}')
     if record['repo_unchanged'] is False:
-        changed = [line for line in after[1].splitlines() if line not in before[1].splitlines()]
-        problems.append('the command changed the repo: ' + '; '.join(changed[:5] or ['tracked content differs']))
-    return record, problems
+        changed = [line for line in after['status'] if line and line not in before['status']]
+        if before['head'] != after['head']:
+            changed.insert(0, f'HEAD moved {before["head"][:12]} -> {after["head"][:12]}')
+        problems.append('the original checkout changed during the run: ' +
+                        '; '.join(changed[:5] or ['file contents, refs or ignored files differ']))
+    if before is None:
+        notes.append('not a git checkout: whether the repo changed was NOT verified')
+    return record, problems, notes
 
 
 # ------------------------------------------------------------------ check
@@ -133,9 +246,49 @@ def load(spec_path):
 
 
 def stage_blocks(stdout):
-    """Split capture output on '== stage: <id> ==' markers, if present."""
+    """Split capture output on '== stage: <id> ==' marker lines."""
     marks = list(STAGE_MARK.finditer(stdout))
     return {m.group(1): stdout[m.end():marks[i + 1].start() if i + 1 < len(marks) else len(stdout)] for i, m in enumerate(marks)}
+
+
+def norm(line):
+    return ' '.join(line.split())
+
+
+def regular_file_under(root, rel, what):
+    """Resolve rel against root, following links, and require a regular file inside root."""
+    if Path(rel).is_absolute() or rel.startswith('~'):
+        raise ReelError(f'{what} {rel} must be a relative path')
+    root = Path(root).resolve()
+    target = (root / rel).resolve()
+    if not inside(target, root):
+        raise ReelError(f'{what} {rel} resolves outside {root.name}/')
+    if not target.is_file():
+        raise ReelError(f'{what} {rel} is not a regular file')
+    return target
+
+
+CAPTURE_FIELDS = {'schema': str, 'command': list, 'returncode': int, 'stdout': str}
+
+
+def read_capture(spec_path, ref):
+    path = regular_file_under(Path(spec_path).parent, ref, 'capture')
+    try:
+        cap = json.loads(path.read_text())
+    except ValueError as exc:
+        raise ReelError(f'capture {ref} is not JSON: {exc}') from exc
+    if not isinstance(cap, dict):
+        raise ReelError(f'capture {ref} must be a JSON object written by `render_reel.py capture`')
+    for key, kind in CAPTURE_FIELDS.items():
+        if not isinstance(cap.get(key), kind) or isinstance(cap.get(key), bool):
+            raise ReelError(f'capture {ref}: missing or invalid "{key}"')
+    if cap['schema'] != 'reel-capture/1':
+        raise ReelError(f'capture {ref} is not a reel-capture/1 record')
+    if cap['returncode'] != 0:
+        raise ReelError(f'capture command exited {cap["returncode"]}; fix the run before rendering')
+    if cap.get('repo_unchanged') is False:
+        raise ReelError('capture command changed the target repo')
+    return cap
 
 
 def check(spec, spec_path, repo=None):
@@ -148,27 +301,25 @@ def check(spec, spec_path, repo=None):
         errors.append('"capture" must name the JSON written by `render_reel.py capture`; reels show real execution output only')
     else:
         try:
-            cap = json.loads((Path(spec_path).parent / cap_ref).read_text())
-        except (OSError, ValueError) as exc:
-            errors.append(f'cannot read capture {cap_ref}: {exc}')
+            cap = read_capture(spec_path, cap_ref)
+        except (OSError, ReelError) as exc:
+            errors.append(str(exc))
     if cap is not None:
-        if cap.get('schema') != 'reel-capture/1' or not isinstance(cap.get('stdout'), str):
-            errors.append('capture is not a reel-capture/1 record')
-            cap = None
-        elif cap.get('returncode'):
-            errors.append(f'capture command exited {cap["returncode"]}; fix the run before rendering')
-        elif cap.get('repo_unchanged') is False:
-            errors.append('capture command changed the target repo')
-    if cap is not None:
+        if cap.get('repo_unchanged') is None:
+            warnings.append('capture ran outside git: whether the target repo changed was not verified')
         blocks = stage_blocks(cap['stdout'])
+        if not blocks:
+            warnings.append('capture has no "== stage: <id> ==" markers; values are matched against all output, '
+                            'not tied to their stage. Print a marker before each stage')
         for s in stages:
-            text = blocks.get(s['id'], cap['stdout'] if not blocks else None)
+            text = blocks.get(s['id'], None if blocks else cap['stdout'])
             if text is None:
                 errors.append(f'{s["id"]}: capture has no "== stage: {s["id"]} ==" block')
                 continue
+            lines = {norm(line) for line in text.splitlines()}
             for line in s.get('before', []) + s['after']:
-                if line.strip() and line.strip() not in text:
-                    errors.append(f'{s["id"]}: shown value not in captured output: {line.strip()!r}')
+                if norm(line) and norm(line) not in lines:
+                    errors.append(f'{s["id"]}: shown value is not a complete line of captured output: {line.strip()!r}')
     total = sum(s['duration'] for s in stages)
     if not 15 <= total <= 60:
         warnings.append(f'total duration {total:g}s; a pipeline reel works best at 15-60 s (use chapters for more)')
@@ -200,18 +351,22 @@ def check(spec, spec_path, repo=None):
             errors.append(f'{sid}: narration should end with sentence punctuation (subtitle and TTS phrasing)')
         if not s['role'].rstrip().endswith(('.', '?', '!')):
             warnings.append(f'{sid}: role has no final punctuation')
+        if s['duration'] < MIN_STAGE_SECONDS:
+            errors.append(f'{sid}: {s["duration"]:g}s is too short to read; use at least {MIN_STAGE_SECONDS:g}s')
         words = len(s['narration'].split())
         if words / s['duration'] > WORDS_PER_SECOND:
             need = math.ceil(words / WORDS_PER_SECOND * 2) / 2
             errors.append(f'{sid}: {words} words in {s["duration"]:g}s is too fast; use >= {need:g}s or trim the narration')
-        if repo is not None:
-            target = Path(repo) / s['source']
-            if not target.is_file():
-                errors.append(f'{sid}: source {s["source"]} is not a file in the repo')
-            elif s.get('symbol') and not re.search(r'\b' + re.escape(s['symbol'].split('.')[-1]) + r'\b', target.read_text(errors='replace')):
-                errors.append(f'{sid}: symbol {s["symbol"]} not found in {s["source"]}')
         if Path(s['source']).is_absolute() or s['source'].startswith(('~', '/Users/', '/home/')):
             errors.append(f'{sid}: source must be repo-relative')
+        elif repo is not None:
+            try:
+                target = regular_file_under(repo, s['source'], 'source')
+            except ReelError as exc:
+                errors.append(f'{sid}: {exc}')
+            else:
+                if s.get('symbol') and not re.search(r'\b' + re.escape(s['symbol'].split('.')[-1]) + r'\b', target.read_text(errors='replace')):
+                    errors.append(f'{sid}: symbol {s["symbol"]} not found in {s["source"]}')
     return errors, warnings
 
 
@@ -256,23 +411,40 @@ def split_caption(text, width=42):
     return ['\n'.join(lines[i:i + 2]) for i in range(0, len(lines), 2)]
 
 
+SRT_LITERAL = str.maketrans({'<': '\uff1c', '>': '\uff1e', '{': '\uff5b', '}': '\uff5d'})
+
+
+def srt_text(text):
+    """Cue text that SRT readers show literally: no <b>/<font> tags or {\\an8} overrides."""
+    return text.translate(SRT_LITERAL)
+
+
 def srt(spec, spans=None, lead=0.15, gap=0.1):
     """Each stage's narration becomes 1+ cues, split by length.
 
-    Without `spans` a cue fills its stage window. With measured speech spans
-    (start, end) per stage, from reel_audio.py, cues follow the actual voice.
+    Without `spans` cues fill the stage window minus a small lead and gap
+    (scaled down for short stages). With measured speech spans (start, end)
+    per stage, from reel_audio.py, cues follow the voice. Cues never leave
+    their stage interval and never overlap after millisecond rounding.
     """
     cues = []
     for i, (start, end, s) in enumerate(timeline(spec)):
-        a, b = spans[i] if spans else (start + lead, end - gap)
-        chunks = split_caption(s['narration'])
-        span = max(0.5, b - a)
+        if spans:
+            a, b = max(start, spans[i][0]), min(end, spans[i][1])
+        else:
+            k = min(1.0, (end - start) / 4 / (lead + gap))
+            a, b = start + lead * k, end - gap * k
+        chunks = split_caption(srt_text(s['narration']))
+        a_ms, b_ms = math.ceil(a * 1000), math.floor(b * 1000)
+        if b_ms - a_ms < 200 * len(chunks):
+            raise ReelError(f'{s["id"]}: {b - a:.2f}s is too short for {len(chunks)} subtitle cue(s); lengthen the stage')
         total = sum(len(c) for c in chunks)
-        t = a
+        t, used = a_ms, 0
         for c in chunks:
-            d = span * len(c) / total
-            cues.append((t, t + d, c))
-            t += d
+            used += len(c)
+            nxt = a_ms + (b_ms - a_ms) * used // total
+            cues.append((t / 1000, nxt / 1000, c))
+            t = nxt
     return ''.join(f'{i}\n{stamp(a)} --> {stamp(b)}\n{text}\n\n' for i, (a, b, text) in enumerate(cues, 1))
 
 
@@ -293,12 +465,12 @@ def parse_srt(text):
 CSS = '''*{box-sizing:border-box}html,body{margin:0;background:#e9edf2}
 body{font:16px/1.4 "Helvetica Neue",Arial,sans-serif;color:#172b45;padding:16px}
 #scene{position:relative;width:__W__px;height:__H__px;background:#fbfaf6;overflow:hidden;margin:auto;
- display:grid;grid-template-columns:780px 1fr;grid-template-rows:56px 1fr 108px;gap:0 28px;padding:24px 24px 0}
+ display:grid;grid-template-columns:780px 1fr;grid-template-rows:56px minmax(0,1fr) auto 108px;gap:0 28px;padding:24px 24px 0}
 code,pre,.mono{font-family:"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace;
  font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;font-kerning:none}
-.title{grid-column:1/3;font-size:22px;font-weight:700;white-space:nowrap;overflow:hidden;color:#3a4a5e}
+.title{grid-column:1/3;grid-row:1;font-size:22px;font-weight:700;white-space:nowrap;overflow:hidden;color:#3a4a5e}
 .title small{font-weight:400;color:#6b7a8c;font-size:15px;margin-left:12px}
-.left{grid-column:1;display:flex;flex-direction:column;gap:12px;min-height:0}
+.left{grid-column:1;grid-row:2;display:flex;flex-direction:column;gap:12px;min-height:0;overflow:hidden}
 .panel{background:#fff;border:2px solid #23344a;border-radius:12px;padding:10px 14px;overflow:hidden}
 .panel h3{margin:0 0 6px;font-size:14px;letter-spacing:.06em;text-transform:uppercase;color:#6b7a8c}
 pre{margin:0;font-size:19px;line-height:1.45;white-space:pre;overflow:hidden}
@@ -307,15 +479,15 @@ pre span{display:block;padding:0 6px;border-radius:4px}
 .chg{background:#dff5e7;box-shadow:inset 4px 0 #168052}
 .old{color:#7b8794}
 .pending .after{visibility:hidden}
-.right{grid-column:2;display:flex;flex-direction:column;gap:14px;min-width:0;padding-top:4px}
+.right{grid-column:2;grid-row:2;overflow:hidden;display:flex;flex-direction:column;gap:14px;min-width:0;padding-top:4px}
 .step{font-size:15px;color:#6b7a8c;letter-spacing:.06em;text-transform:uppercase}
 .name{font-size:38px;font-weight:800;line-height:1.1;white-space:nowrap;overflow:hidden}
 .path{font-size:17px;background:#eef2f7;border-radius:8px;padding:8px 10px;overflow-wrap:anywhere;hyphens:manual}
 .role{font-size:22px;line-height:1.35;color:#23344a}
-.caption{position:absolute;left:24px;right:24px;bottom:120px;text-align:center;font-size:24px;color:#fff;
- background:rgba(23,43,69,.88);border-radius:8px;padding:6px 14px;display:none}
+.caption{grid-column:1/3;grid-row:3;margin-top:10px;text-align:center;font-size:24px;line-height:1.3;color:#fff;
+ background:rgba(23,43,69,.92);border-radius:8px;padding:6px 14px;display:none}
 .captions .caption{display:block}
-.strip{grid-column:1/3;align-self:center;display:flex;gap:8px;list-style:none;margin:0;padding:0}
+.strip{grid-column:1/3;grid-row:4;align-self:center;display:flex;gap:8px;list-style:none;margin:0;padding:0}
 .strip li{flex:1;min-width:0;text-align:center;font-size:15px;padding:10px 4px;border-radius:8px;border:2px solid #c3ccd8;
  color:#6b7a8c;white-space:nowrap;overflow:hidden;background:#fff}
 .strip li.done{border-color:#7aa892;color:#3d6b55;background:#f1f8f4}
@@ -362,6 +534,10 @@ function qa(){const out=[],box=e=>e.getBoundingClientRect();
  const zones=['.left','.right','.strip'].map(s=>box(scene.querySelector(s)));
  for(let a=0;a<zones.length;a++)for(let b=a+1;b<zones.length;b++){const A=zones[a],B=zones[b];
   if(A.left<B.right-1&&B.left<A.right-1&&A.top<B.bottom-1&&B.top<A.bottom-1)out.push({stage:D.stages[cur].id,element:'zones',problem:'layout zones overlap'})}
+ const cap=$('caption');if(cap.offsetParent!==null){const C=box(cap);
+  for(const e of scene.querySelectorAll('.left pre span,.left h3,.right>*')){const r=box(e);
+   if(r.width&&r.height&&r.left<C.right-1&&C.left<r.right-1&&r.top<C.bottom-1&&C.top<r.bottom-1){
+    out.push({stage:D.stages[cur].id,element:'caption',problem:'caption covers content'});break}}}
  const S=box(scene);for(const e of scene.querySelectorAll('[data-qa]')){const r=box(e);
   if(e.offsetParent!==null&&(r.right>S.right+1||r.bottom>S.bottom+1))out.push({stage:D.stages[cur].id,element:e.dataset.qa,problem:'outside the frame'})}
  return out}
@@ -387,19 +563,20 @@ def render(spec, captions=False, reveal=0.35):
     strip = ''.join(f'<li data-qa="strip-{e(s["id"])}">{e(s.get("label", s["name"]))}</li>' for s in spec['stages'])
     body = f'''<div id="scene" role="img" aria-label="{e(spec["title"])}">
 <div class="title" data-qa="title">{e(spec["title"])}<small>{e(sub)}</small></div>
-<div class="left">
+<div class="left" data-qa="left-zone">
  <div class="panel" data-qa="code-panel"><h3>Code</h3><pre id="code" data-qa="code"></pre></div>
  <div class="panel" id="beforeBox" data-qa="before-panel"><h3>Input</h3><pre id="before" data-qa="before"></pre></div>
  <div class="panel after" data-qa="after-panel"><h3>Output (captured)</h3><pre id="after" data-qa="after"></pre></div>
 </div>
-<div class="right"><div class="step" id="step"></div><div class="name" id="name" data-qa="name"></div>
+<div class="right" data-qa="right-zone"><div class="step" id="step"></div><div class="name" id="name" data-qa="name"></div>
  <div class="path mono" id="path" data-qa="path"></div><div class="role" id="role" data-qa="role"></div></div>
 <ol class="strip" id="strip">{strip}</ol>
 <div class="caption" id="caption" data-qa="caption"></div>
 </div>
 <div class="controls"><button id="prev">Previous</button><button id="play">Play</button><button id="next">Next</button>
 <label for="t">Time</label><input id="t" type="range" min="0" step="0.01" value="0"></div>'''
-    payload = json.dumps(data, ensure_ascii=False).replace('</', '<\\/')
+    # Every "<" becomes \u003c so source text such as <!-- or <script cannot change how the block parses.
+    payload = json.dumps(data, ensure_ascii=False).replace('<', '\\u003c')
     css = CSS.replace('__W__', str(WIDTH)).replace('__H__', str(HEIGHT))
     return (f'<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{e(spec["title"])}</title><style>{css}</style></head><body>{body}'
@@ -415,13 +592,23 @@ def report(errors, warnings):
         print(f'ERROR {e}', file=sys.stderr)
 
 
+def guard_repo(errors, repo, outputs, allow):
+    if repo and not allow:
+        for target in filter(None, outputs):
+            if inside(target, repo):
+                errors.append(f'{target} is inside the target repo; write review output to a temp or explicit folder')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
-    c = sub.add_parser('capture', help='run the real code once; record stdout and repo state')
+    c = sub.add_parser('capture', help='run the real code once in a scratch copy; record stdout and repo state')
     c.add_argument('--repo', type=Path, required=True)
     c.add_argument('--out', type=Path, required=True)
     c.add_argument('--timeout', type=int, default=600)
+    c.add_argument('--in-place', action='store_true', help='run in the original checkout instead of a scratch copy (detection only)')
+    c.add_argument('--allow-non-git', action='store_true', help='allow a folder that is not a git checkout; no-change cannot be verified')
+    c.add_argument('--force', action='store_true', help='replace an existing capture file')
     c.add_argument('command', nargs=argparse.REMAINDER, help='after --, the command as separate arguments')
     k = sub.add_parser('check', help='validate a reel spec without a browser')
     k.add_argument('spec', type=Path)
@@ -433,31 +620,44 @@ def main(argv=None):
     r.add_argument('--srt', type=Path, help='also write subtitles')
     r.add_argument('--captions', action='store_true', help='show narration captions in the frame (burned into an MP4 export)')
     r.add_argument('--allow-repo-output', action='store_true', help='permit writing inside --repo (not for review mode)')
+    r.add_argument('--force', action='store_true', help='replace existing output files')
     s = sub.add_parser('srt', help='write subtitles from narration and stage timing')
     s.add_argument('spec', type=Path)
     s.add_argument('-o', '--out', type=Path, required=True)
+    s.add_argument('--repo', type=Path, help='target repo: refuse output inside it')
+    s.add_argument('--allow-repo-output', action='store_true')
+    s.add_argument('--force', action='store_true', help='replace an existing file')
     args = ap.parse_args(argv)
     try:
         if args.cmd == 'capture':
             command = args.command[1:] if args.command[:1] == ['--'] else args.command
             if not command:
                 ap.error('give the command after --, for example: -- python /tmp/reel/run_stages.py')
-            record, problems = capture(args.repo, command, args.out, args.timeout)
+            record, problems, notes = capture(args.repo, command, args.out, args.timeout, args.in_place,
+                                              args.allow_non_git, args.force)
+            for n in notes:
+                print(f'WARN  {n}', file=sys.stderr)
             for p in problems:
                 print(f'ERROR {p}', file=sys.stderr)
             if not problems:
-                print(f'captured {len(record["stdout"].splitlines())} output lines; repo unchanged: {record["repo_unchanged"]}')
+                print(f'captured {len(record["stdout"].splitlines())} output lines in a {record["ran_in"]}; '
+                      f'original checkout unchanged: {record["repo_unchanged"]}')
             return 1 if problems else 0
         spec = load(args.spec)
         if args.cmd == 'srt':
-            args.out.write_text(srt(spec))
+            errors = []
+            guard_repo(errors, args.repo, [args.out], args.allow_repo_output)
+            check_outputs([args.out], [args.spec], args.force)
+            report(errors, [])
+            if errors:
+                return 1
+            write_output(args.out, srt(spec), args.force)
             print(f'wrote {args.out}')
             return 0
         errors, warnings = check(spec, args.spec, getattr(args, 'repo', None))
-        if args.cmd == 'render' and args.repo and not args.allow_repo_output:
-            for target in filter(None, (args.out, args.srt)):
-                if inside(target, args.repo):
-                    errors.append(f'{target} is inside the target repo; write review output to a temp or explicit folder')
+        if args.cmd == 'render':
+            guard_repo(errors, args.repo, [args.out, args.srt], args.allow_repo_output)
+            check_outputs([args.out, args.srt], [args.spec], args.force)
         report(errors, warnings)
         if errors:
             return 1
@@ -466,10 +666,10 @@ def main(argv=None):
             total = sum(st['duration'] for st in spec['stages'])
             print(f'ok: {len(spec["stages"])} stages, {total:g}s; ligature-prone sequences (rendered literally): {lig or "none"}')
             return 0
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(render(spec, args.captions))
+        subtitles = srt(spec) if args.srt else None
+        write_output(args.out, render(spec, args.captions), args.force)
         if args.srt:
-            args.srt.write_text(srt(spec))
+            write_output(args.srt, subtitles, args.force)
         print(f'wrote {args.out}' + (f' and {args.srt}' if args.srt else '') + '; inspect storyboard stills before the final render')
         return 0
     except (ReelError, OSError, ValueError) as exc:
