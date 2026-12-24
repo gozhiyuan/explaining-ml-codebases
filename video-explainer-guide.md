@@ -199,12 +199,15 @@ nodes, edges and tokens, limits) is in `python render_reel.py --help`.
 **Grounding.** Print every intermediate inside the stage's block of the runner
 output, for example `print("scores", [round(s, 2) for s in scores])`. `check`
 rejects a `values` beat that is not a complete captured line, and any number
-shown anywhere else (formulas, labels, bars, cells, sums, nodes, tokens, a
-declared matrix `shape`, and the numbers a code `replace` adds to its line)
-that is not printed in that stage's block. A number printed by another stage
-does not count. Numbers are read by one lexer, so `.25`, `7.`, `-0.5` and
-`1e-3` are checked like `0.42`. The callout shows a matrix shape only when the
-beat declares `"shape": "(3, 2)"`, and that shape must be printed too.
+shown anywhere else (formulas, labels, bars, cells, sums, nodes, tokens, and
+the numbers a code `replace` adds to its line) that is not printed in that
+stage's block. A number printed by another stage does not count. Numbers are
+read by one lexer, so `.25`, `7.`, `-0.5` and `1e-3` are checked like `0.42`,
+and compared as exact decimals: `0.5` matches a printed `0.50`, but
+`0.42000000000000001` does not match `0.42`. The callout shows a matrix shape
+only when the beat declares `"shape": "(3, 2)"`, and the stage must print that
+ordered shape, for example with `print(x.shape)`: a printed `(3, 2)` does not
+ground a declared `(2, 3)`.
 
 Unknown fields are errors. Spec strings are only ever written as text, never
 as markup or attributes, so `<script>`, `onload=` or `javascript:` in a label
@@ -225,8 +228,10 @@ python "$SKILL_DIR/scripts/render_reel.py" scene my-scene.html -o /tmp/reel-<top
 which writes the data with the same escaped serializer as the reel player,
 validates the `narration-timing/1` spec (section 5) that drives the scene's
 captions and transitions, and grounds every number in the data and narration
-strings against the named stage blocks. JSON numbers are treated as layout or
-timing; put shown values in strings. For a tier 3 timing spec, or any other
+strings against the named stage blocks. For the timing spec only the title
+and narration count, since ids, times and the schema name never reach the
+screen. JSON numbers are treated as layout or timing; put shown values in
+strings. For a tier 3 timing spec, or any other
 JSON you show, run the same check alone:
 
 ```bash
