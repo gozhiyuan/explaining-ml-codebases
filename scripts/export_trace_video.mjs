@@ -5,7 +5,9 @@
  * NODE_PATH may point to an existing package directory.
  * Usage: node export_trace_video.mjs player.html -o out.mp4 [--fps 12]
  *        node export_trace_video.mjs player.html --stills-dir storyboard/
- *        [--browser-channel chrome]
+ *        [--browser-channel chrome] [--no-sandbox]
+ * Chromium runs with its sandbox; if it cannot start that way the export
+ * fails unless --no-sandbox is given explicitly.
  * Stills mode needs a new folder; it writes still-NNN.png plus qa.json (the
  * player's own layout checks) and exits 1 on findings.
  * Exit codes: 0 success, 1 error or QA findings, 2 usage error.
@@ -42,13 +44,13 @@ function run(command, args) {
   });
 }
 
-async function launch(chromium, channel) {
-  const options = { headless: true, chromiumSandbox: true, ...(channel ? { channel } : {}) };
+async function launch(chromium, channel, sandbox) {
+  if (!sandbox) console.error('WARN Chromium sandbox disabled by --no-sandbox. Export only players you generated.');
   try {
-    return await chromium.launch(options);
+    return await chromium.launch({ headless: true, chromiumSandbox: sandbox, ...(channel ? { channel } : {}) });
   } catch (e) {
-    console.error(`WARN Chromium sandbox unavailable (${e.message.split('\n')[0]}); retrying without it. Export only players you generated.`);
-    return chromium.launch({ ...options, chromiumSandbox: false });
+    if (!sandbox) throw e;
+    throw new Error(`Chromium did not start with its sandbox (${e.message.split('\n')[0]}). Fix the sandbox, or pass --no-sandbox to continue without it for a player you generated`);
   }
 }
 
@@ -56,12 +58,13 @@ let browser, scratch;
 try {
   const args = process.argv.slice(2);
   const input = args.shift();
-  let output, stills, fps = 12, channel;
+  let output, stills, fps = 12, channel, sandbox = true;
   while (args.length) {
     const arg = args.shift();
     if (arg === '-o') output = args.shift();
     else if (arg === '--stills-dir') stills = args.shift();
     else if (arg === '--fps') fps = Number(args.shift());
+    else if (arg === '--no-sandbox') sandbox = false;
     else if (arg === '--browser-channel') {
       channel = args.shift();
       if (!['chrome', 'msedge'].includes(channel)) throw new UsageError('--browser-channel must be chrome or msedge');
@@ -84,9 +87,14 @@ try {
     await mkdir(path.dirname(path.resolve(stills)), { recursive: true });
     await mkdir(stills, { mode: 0o700 });  // fails if it appeared meanwhile
   }
-  browser = await launch(chromium, channel);
-  const page = await browser.newPage({ viewport: { width: 992, height: 900 }, reducedMotion: 'reduce' });
-  await page.route('**/*', route => /^(file|data|about):/.test(route.request().url()) ? route.continue() : route.abort());
+  browser = await launch(chromium, channel, sandbox);
+  // Local only: offline, no service workers, non-file requests and WebSockets refused, popups closed.
+  const context = await browser.newContext({ viewport: { width: 992, height: 900 }, reducedMotion: 'reduce',
+    offline: true, serviceWorkers: 'block', acceptDownloads: false });
+  await context.route('**/*', route => /^(file|data|about):/.test(route.request().url()) ? route.continue() : route.abort());
+  if (typeof context.routeWebSocket === 'function') await context.routeWebSocket(/.*/, ws => ws.close());
+  const page = await context.newPage();
+  context.on('page', popup => { if (popup !== page) popup.close().catch(() => {}); });
   await page.goto(pathToFileURL(path.resolve(input)).href);
   const trace = await page.evaluate(() => window.explainTrace && ({ duration: window.explainTrace.duration,
     width: window.explainTrace.width, height: window.explainTrace.height, storyboard: window.explainTrace.storyboard }));
