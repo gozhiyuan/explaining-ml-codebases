@@ -281,18 +281,31 @@ class Capture(ReelFixture):
         run('submodule', 'add', '-q', str(lib), 'lib', cwd=self.repo)
         run('commit', '-qm', 'sub', cwd=self.repo)
         gitdir = self.repo / '.git' / 'modules' / 'lib'
-        (self.repo / 'lib' / '.git').write_text(f'gitdir: {gitdir}\n')  # a valid absolute pointer
+        pointer = self.repo / 'lib' / '.git'
+        pointer.write_text(f'gitdir: {gitdir}\n')  # a valid absolute pointer
         config_before = (gitdir / 'config').read_bytes()
-        writer = ('import os, subprocess; print(os.path.lexists("lib/.git")); '
+        writer = ('import os, subprocess; print(any(n.casefold() == ".git" for n in os.listdir("lib"))); '
                   'subprocess.run(["git", "-C", "lib", "config", "reel.marker", "1"], capture_output=True)')
-        out = self.out / 'sub.json'
-        result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', out,
-                             '--', sys.executable, '-c', writer)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        record = json.loads(out.read_text())
-        self.assertEqual(record['stdout'].split(), ['False'])
-        self.assertTrue(record['repo_unchanged'])
-        self.assertEqual((gitdir / 'config').read_bytes(), config_before)
+        for i, name in enumerate(('.git', '.GIT')):  # the same entry on case-insensitive volumes
+            with self.subTest(name=name):
+                pointer = pointer.rename(pointer.with_name(name))
+                out = self.out / f'sub{i}.json'
+                result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', out,
+                                     '--', sys.executable, '-c', writer)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                record = json.loads(out.read_text())
+                self.assertEqual(record['stdout'].split(), ['False'])
+                self.assertTrue(record['repo_unchanged'])
+                self.assertEqual((gitdir / 'config').read_bytes(), config_before)
+
+    def test_redirected_submodule_path_is_not_fingerprinted_again(self):
+        sub = self.repo / 'loop'
+        sub.symlink_to(self.repo)  # a submodule path replaced by a link back to the checkout
+        commit = render_reel.git(self.repo, 'rev-parse', 'HEAD').strip().decode()
+        self.git('update-index', '--add', '--cacheinfo', f'160000,{commit},loop')
+        with unittest.mock.patch.object(render_reel, 'repo_state', wraps=render_reel.repo_state) as spy:
+            render_reel.repo_state(self.repo)
+        self.assertEqual(spy.call_count, 1)  # the link back is recorded, not fingerprinted again
 
     def test_non_utf8_filter_names_are_neutralised(self):
         marker = self.root / 'raw-ran'
@@ -309,20 +322,28 @@ class Capture(ReelFixture):
         nested = self.repo / 'vendor'
         nested.mkdir()
         (nested / 'mod.py').write_text('X = 1\n')
-        (nested / '.git').write_text(f'gitdir: {other}\n')  # absolute pointer file
-        probe = 'import os; print(os.path.exists("vendor/mod.py"), os.path.lexists("vendor/.git"))'
+        names = ('.git', '.GIT')  # the same entry on case-insensitive volumes
+        for i, name in enumerate(names):
+            nested = self.repo / f'vendor{i}'
+            nested.mkdir()
+            (nested / 'mod.py').write_text('X = 1\n')
+            (nested / name).write_text(f'gitdir: {other}\n')  # absolute pointer file
+        probe = ('import os\nfor i in range(2):\n'
+                 '    print(os.path.exists(f"vendor{i}/mod.py"), any(n.casefold() == ".git" for n in os.listdir(f"vendor{i}")))')
         for extra in ([], ['--allow-non-git']):
             with self.subTest(extra=extra):
                 repo = self.repo
                 if extra:
                     repo = self.root / 'plain'
-                    shutil.copytree(self.repo, repo, symlinks=True, ignore=shutil.ignore_patterns('.git'))
-                    (repo / 'vendor' / '.git').write_text(f'gitdir: {other}\n')
+                    shutil.copytree(self.repo, repo, symlinks=True,
+                                    ignore=lambda d, ns: [n for n in ns if n.casefold() == '.git'])
+                    for i, name in enumerate(names):
+                        (repo / f'vendor{i}' / name).write_text(f'gitdir: {other}\n')
                 out = self.out / f'nested{len(extra)}.json'
                 result = self.script('render_reel.py', 'capture', '--repo', repo, '--out', out, *extra,
                                      '--', sys.executable, '-c', probe)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(json.loads(out.read_text())['stdout'].split(), ['True', 'False'])
+                self.assertEqual(json.loads(out.read_text())['stdout'].split(), ['True', 'False'] * 2)
 
     def test_capture_refuses_output_inside_repo(self):
         result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.repo / 'cap.json',

@@ -111,8 +111,10 @@ def git_dir_digest(repo, h):
                 h.update(f'{name}:{rel}:missing\0'.encode())
 
 
-def repo_state(repo):
+def repo_state(repo, _seen=None):
     """Fingerprint HEAD, refs, status, tracked diff, git config/hooks and every untracked or ignored file."""
+    seen = _seen if _seen is not None else set()
+    seen.add(Path(repo).resolve())
     filters = no_filters(repo)
     head = git(repo, 'rev-parse', '--verify', 'HEAD').strip().decode()
     refs = git(repo, 'for-each-ref', '--format=%(refname) %(objectname)')
@@ -127,7 +129,14 @@ def repo_state(repo):
     for entry in git(repo, 'ls-files', '-s', '-z').split(b'\0'):
         if entry.startswith(b'160000 '):
             sub = Path(repo) / os.fsdecode(entry.split(b'\t', 1)[1])
-            h.update(entry + b'\0' + (repo_state(sub)['digest'].encode() if (sub / '.git').exists() else b'not checked out'))
+            real = sub.resolve()
+            if not (sub / '.git').exists():
+                state = b'not checked out'
+            elif sub.is_symlink() or real in seen or not real.is_relative_to(Path(repo).resolve()):
+                state = b'not followed: ' + os.fsencode(real)  # a replaced or redirected submodule path
+            else:
+                state = repo_state(sub, seen)['digest'].encode()
+            h.update(entry + b'\0' + state)
     for rel in sorted(filter(None, git(repo, 'ls-files', '-z', '--others').split(b'\0'))):
         try:
             st = os.lstat(os.path.join(os.fsdecode(repo), os.fsdecode(rel)))
@@ -222,20 +231,26 @@ def copy_entry(src, dst, repo, dest, skipped):
         shutil.copy2(src, dst)
 
 
+def is_git_metadata(name):
+    """True for a path component naming git metadata. Compared case-insensitively
+    because .GIT and .git are the same entry on case-insensitive volumes."""
+    return name.casefold() == '.git'
+
+
 def walk_entries(top):
     """Files and links under top, never entering or listing a .git of any type
-    (a nested checkout's .git folder or its pointer file)."""
+    (a nested checkout's .git folder or its pointer file) in any letter case."""
     for d, dirs, files in os.walk(top):
-        dirs[:] = [x for x in dirs if x != '.git']
+        dirs[:] = [x for x in dirs if not is_git_metadata(x)]
         for n in files + [x for x in dirs if (Path(d) / x).is_symlink()]:
-            if n != '.git':
+            if not is_git_metadata(n):
                 yield Path(d) / n
 
 
 def scratch_copy(repo, dest, git_repo):
     """Copy the working tree (tracked files with local edits, plus untracked
     files that are not ignored) into dest. No .git folder or pointer file is
-    copied. Returns the links that were left out because they point outside
+    copied, whatever its letter case. Returns the links that were left out because they point outside
     the repo."""
     skipped = []
     if git_repo:
@@ -244,7 +259,7 @@ def scratch_copy(repo, dest, git_repo):
     else:
         entries = list(walk_entries(repo))
     for src in entries:
-        if '.git' in src.relative_to(repo).parts or not os.path.lexists(src):
+        if any(map(is_git_metadata, src.relative_to(repo).parts)) or not os.path.lexists(src):
             continue  # git metadata, or deleted in the working tree
         subs = walk_entries(src) if src.is_dir() and not src.is_symlink() else [src]  # a folder is a submodule
         for item in subs:

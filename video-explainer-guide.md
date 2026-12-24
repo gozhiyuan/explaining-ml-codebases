@@ -73,7 +73,7 @@ python "$SKILL_DIR/scripts/render_reel.py" capture --repo <repo> \
 
 `capture` follows the scratch-copy rule in SKILL.md ("Run the real thing when
 it is small"). It copies the working tree (tracked files with their local
-edits, plus untracked files that are not ignored; no `.git`) into a temporary
+edits, plus untracked files that are not ignored; no `.git` folder or pointer file in any letter case) into a temporary
 folder and runs the command there, with `PYTHONDONTWRITEBYTECODE=1`. Ignored
 inputs such as local data or weights are not copied: have the runner read them
 by absolute path. Symlinks into the repo point into the copy; symlinks leading
