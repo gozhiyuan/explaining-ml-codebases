@@ -309,6 +309,19 @@ class AudioFallbacks(ReelFixture):
         self.assertEqual(cmd[cmd.index('-c:s') + 1], 'mov_text')
         self.assertIn('-n', cmd)
 
+    def test_kokoro_probe_ignores_modules_in_the_current_folder(self):
+        planted = self.root / 'planted'
+        planted.mkdir()
+        (planted / 'kokoro_onnx.py').write_text('')
+        (self.root / 'kokoro-v1.0.int8.onnx').write_text('x')
+        (self.root / 'voices-v1.0.bin').write_text('x')
+        cwd = os.getcwd()
+        os.chdir(planted)
+        try:
+            self.assertFalse(reel_audio.kokoro_ready(sys.executable, self.root))
+        finally:
+            os.chdir(cwd)
+
     def test_new_scripts_never_use_a_shell(self):
         for name in ('render_reel.py', 'reel_audio.py', 'fetch_kokoro.py'):
             source = (ROOT / 'scripts' / name).read_text()

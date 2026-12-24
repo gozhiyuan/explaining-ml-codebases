@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -47,20 +48,27 @@ with wave.open(out, "wb") as w:
 
 # ---------------------------------------------------------------- engines
 
+def interpreter(python):
+    # Absolute without resolving the venv symlink; bare names stay on PATH lookup.
+    return os.path.abspath(python) if os.sep in python else python
+
+
 def kokoro_files(model_dir):
     if not model_dir:
         return None
     model_dir = Path(model_dir)
     models = sorted(model_dir.glob('kokoro-v*.onnx'))
     voices = model_dir / 'voices-v1.0.bin'
-    return (models[0], voices) if models and voices.is_file() else None
+    return (models[0].absolute(), voices.absolute()) if models and voices.is_file() else None
 
 
 def kokoro_ready(python, model_dir):
     if not kokoro_files(model_dir):
         return False
     try:
-        return subprocess.run([python, '-c', 'import kokoro_onnx'], capture_output=True, timeout=60).returncode == 0
+        # -I and a neutral cwd: never import modules planted in the current folder.
+        return subprocess.run([interpreter(python), '-I', '-c', 'import kokoro_onnx'], capture_output=True,
+                              timeout=60, cwd=tempfile.gettempdir()).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -91,9 +99,9 @@ def synth(engine, text, out, args, workdir):
             cmd[1:1] = ['-v', args.voice]
     else:
         model, voices = kokoro_files(args.kokoro_dir)
-        cmd = [args.python, '-c', KOKORO_RUNNER, str(model), str(voices), args.voice or 'af_heart',
+        cmd = [interpreter(args.python), '-I', '-c', KOKORO_RUNNER, str(model), str(voices), args.voice or 'af_heart',
                args.lang, str(args.speed), text, str(out)]
-    done = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    done = subprocess.run(cmd, capture_output=True, text=True, timeout=300, cwd=workdir)
     if done.returncode or not Path(out).is_file():
         raise ReelError(f'{engine} failed: {done.stderr.strip()[-400:] or "no audio written"}')
 
@@ -141,7 +149,7 @@ def tts(args):
     cues, segments = [], []
     with tempfile.TemporaryDirectory(prefix='reel-tts-') as tmp:
         for i, (start, end, stage) in enumerate(timeline(spec)):
-            wav = Path(tmp) / f'{i:02d}.wav'
+            wav = Path(tmp).absolute() / f'{i:02d}.wav'
             synth(engine, stage['narration'], wav, args, tmp)
             rate, pcm = read_wav(wav)
             if rate != RATE:
