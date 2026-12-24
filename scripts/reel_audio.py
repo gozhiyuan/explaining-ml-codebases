@@ -29,7 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_kokoro  # noqa: E402
-from render_reel import ReelError, check_outputs, inside, load, publish, srt, timeline, write_output  # noqa: E402
+from render_reel import ReelError, check_outputs, inside, load, repo_root, publish, srt, timeline, write_output  # noqa: E402
 
 RATE = 24000
 LEAD = 0.15        # seconds of silence before each stage's narration
@@ -377,7 +377,7 @@ def main(argv=None):
             args.cues = args.cues or args.out.with_suffix('.cues.json')
         if args.cmd in ('tts', 'mux') and args.repo and not args.allow_repo_output:
             for target in filter(None, (args.out, getattr(args, 'cues', None), args.srt if args.cmd == 'tts' else None)):
-                if inside(target, args.repo):
+                if inside(target, repo_root(args.repo)):
                     raise ReelError(f'{target} is inside the target repo; write review output to a temp or explicit folder')
         if args.cmd == 'tts':
             return tts(args)

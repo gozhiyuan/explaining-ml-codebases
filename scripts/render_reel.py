@@ -46,22 +46,27 @@ class ReelError(ValueError):
     pass
 
 
-GIT_ENV = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'}
+GIT_ENV = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0', 'GIT_NO_LAZY_FETCH': '1'}
+SAFE_GIT = ['-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'diff.autoRefreshIndex=false',
+            '-c', 'protocol.allow=never']
+NO_HOOKS = ['-c', 'core.hooksPath=/dev/null']
 
 
-SAFE_GIT = ['-c', 'core.fsmonitor=false', '-c', 'diff.external=']
-
-
-def git(repo, *args, overrides=()):
+def git(repo, *args, overrides=(), hooks_off=True):
     """Run a read-only git query; raise ReelError when it cannot answer.
 
-    Optional locks are off so `status` does not refresh the index; fsmonitor,
-    external diff tools and (in repo_state) filter drivers are disabled so no
-    repo-configured helper runs. These read-only commands run no hooks.
+    Optional locks are off so `status` does not refresh the index. Hooks,
+    fsmonitor, external diff tools, lazy fetches from promisor remotes and
+    (in repo_state) filter drivers are disabled so no repo-configured command
+    runs. `overrides` are (key, value) config pairs passed through the
+    environment, so a key containing "=" cannot be misparsed.
     """
+    env = dict(os.environ, **GIT_ENV, GIT_CONFIG_COUNT=str(len(overrides)))
+    for i, (key, value) in enumerate(overrides):
+        env[f'GIT_CONFIG_KEY_{i}'], env[f'GIT_CONFIG_VALUE_{i}'] = key, value
     try:
-        done = subprocess.run(['git', *SAFE_GIT, *overrides, '-C', str(repo), *args], capture_output=True,
-                              timeout=120, env=dict(os.environ, **GIT_ENV))
+        done = subprocess.run(['git', *SAFE_GIT, *(NO_HOOKS if hooks_off else []), '-C', str(repo), *args],
+                              capture_output=True, timeout=120, env=env)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ReelError(f'git {args[0]} failed: {exc}') from exc
     if done.returncode:
@@ -77,32 +82,35 @@ def is_git_repo(repo):
 
 
 def no_filters(repo):
-    """-c overrides that blank every configured clean/smudge/process filter command."""
-    try:
-        listed = git(repo, 'config', '--get-regexp', r'^filter\..*\.(clean|smudge|process|required)$')
-    except ReelError:
-        return []  # exit 1: no filters configured
-    out = []
-    for line in listed.decode(errors='replace').splitlines():
-        key = line.split(' ', 1)[0]
-        out += ['-c', f'{key}=false' if key.endswith('.required') else f'{key}=']
-    return out
+    """Config overrides that blank every configured clean/smudge/process filter command."""
+    cmd = ['git', *SAFE_GIT, *NO_HOOKS, '-C', str(repo), 'config', '-z', '--name-only', '--get-regexp',
+           r'^filter\..*\.(clean|smudge|process|required)$']
+    done = subprocess.run(cmd, capture_output=True, timeout=60, env=dict(os.environ, **GIT_ENV))
+    if done.returncode == 1:
+        return []  # no filters configured
+    if done.returncode:
+        raise ReelError(f'git config failed: {done.stderr.decode(errors="replace").strip()[-300:]}')
+    keys = [os.fsdecode(k) for k in done.stdout.split(b'\0') if k]
+    return [(k, 'false' if k.endswith('.required') else '') for k in keys]
 
 
 def git_dir_digest(repo, h):
-    """Add the repo's own config, info/ and hooks/ (contents and modes) to the digest."""
+    """Add the repo's own config, info/ and hooks (contents, modes and link targets) to the digest."""
     for name in ('config', 'config.worktree', 'info', 'hooks'):
-        root = Path(os.fsdecode(git(repo, 'rev-parse', '--git-path', name).strip()))
+        root = Path(os.fsdecode(git(repo, 'rev-parse', '--git-path', name, hooks_off=False).strip()))
         root = root if root.is_absolute() else Path(repo) / root
         files = sorted(root.rglob('*')) if root.is_dir() else [root]
         for f in files:
+            rel = f.relative_to(root).as_posix() if f != root else '.'
             try:
                 st = os.lstat(f)
-                h.update(f'{name}:{f.name}:{st.st_mode}:{st.st_size}\0'.encode())
-                if f.is_file() and not f.is_symlink():
+                h.update(f'{name}:{rel}:{st.st_mode}:{st.st_size}\0'.encode())
+                if f.is_symlink():
+                    h.update(os.fsencode(os.readlink(f)) + b'\0')
+                if f.is_file():  # follows a link to hash its target
                     h.update(hashlib.sha256(f.read_bytes()).digest())
             except OSError:
-                h.update(f'{name}:{f.name}:missing\0'.encode())
+                h.update(f'{name}:{rel}:missing\0'.encode())
 
 
 def repo_state(repo):
@@ -110,8 +118,10 @@ def repo_state(repo):
     filters = no_filters(repo)
     head = git(repo, 'rev-parse', '--verify', 'HEAD').strip().decode()
     refs = git(repo, 'for-each-ref', '--format=%(refname) %(objectname)')
-    status = git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching', overrides=filters)
-    diff = git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', overrides=filters)
+    status = git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching',
+                 '--ignore-submodules=dirty', overrides=filters)
+    diff = git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--binary', 'HEAD',
+               overrides=filters)
     h = hashlib.sha256(b'\0'.join([head.encode(), refs, status, diff]))
     git_dir_digest(repo, h)
     for rel in sorted(filter(None, git(repo, 'ls-files', '-z', '--others').split(b'\0'))):
@@ -121,6 +131,14 @@ def repo_state(repo):
         except OSError:
             h.update(rel + b'\0missing\0')
     return {'head': head, 'digest': h.hexdigest(), 'status': status.decode(errors='replace').split('\0')}
+
+
+def repo_root(path):
+    """The git worktree root containing path, or path itself outside git."""
+    try:
+        return Path(os.fsdecode(git(path, 'rev-parse', '--show-toplevel').strip())).resolve()
+    except ReelError:
+        return Path(path).resolve()
 
 
 def inside(path, folder):
@@ -188,6 +206,8 @@ def copy_entry(src, dst, repo, dest, skipped):
             skipped.append(str(src.relative_to(repo)))
             return
         os.symlink(os.path.relpath(Path(dest) / target.relative_to(repo), dst.parent), dst)
+    elif not inside(src.resolve(), repo):  # a parent folder became a link leading outside
+        skipped.append(str(src.relative_to(repo)))
     else:
         shutil.copy2(src, dst)
 
@@ -224,14 +244,15 @@ def scratch_copy(repo, dest, git_repo):
 
 def capture(repo, command, out, timeout, in_place=False, allow_non_git=False, force=False):
     repo = Path(repo).resolve()
-    if inside(out, repo):
+    git_repo = is_git_repo(repo)
+    root = repo_root(repo) if git_repo else repo  # --repo may be a subfolder of the checkout
+    if inside(out, root):
         raise ReelError('write the capture outside the target repo; this mode must not change it')
     check_outputs([out], force=force)
-    git_repo = is_git_repo(repo)
     if not git_repo and not allow_non_git:
         raise ReelError(f'{repo} is not a git checkout, so "nothing changed" cannot be verified; '
                         'pass --allow-non-git to run anyway without that claim')
-    before = repo_state(repo) if git_repo else None
+    before = repo_state(root) if git_repo else None
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     with tempfile.TemporaryDirectory(prefix='reel-capture-') as tmp:
         workdir, skipped = repo, []
@@ -245,7 +266,7 @@ def capture(repo, command, out, timeout, in_place=False, allow_non_git=False, fo
             raise ReelError(f'command timed out after {timeout}s') from exc
         except OSError as exc:
             raise ReelError(f'could not run {command[0]}: {exc}') from exc
-    after = repo_state(repo) if git_repo else None
+    after = repo_state(root) if git_repo else None
     record = {
         'schema': 'reel-capture/1',
         'command': command,
@@ -316,7 +337,8 @@ def stage_blocks(stdout):
 
 
 def norm(line):
-    return ' '.join(line.split())
+    """Trim indentation and margins only; spaces inside a printed value are meaningful."""
+    return line.strip()
 
 
 def regular_file_under(root, rel, what):
@@ -355,6 +377,14 @@ def read_capture(spec_path, ref):
     return cap
 
 
+def capture_path(spec, spec_path):
+    """Resolved capture path for output guards, or None when it cannot be resolved."""
+    try:
+        return regular_file_under(Path(spec_path).parent, spec.get('capture') or '', 'capture')
+    except (ReelError, OSError):
+        return None
+
+
 def check(spec, spec_path, repo=None):
     """Return (errors, warnings). Deterministic; no browser or network."""
     errors, warnings = [], []
@@ -381,6 +411,8 @@ def check(spec, spec_path, repo=None):
                 errors.append(f'{s["id"]}: capture has no "== stage: {s["id"]} ==" block')
                 continue
             lines = {norm(line) for line in text.splitlines()}
+            if not any(norm(line) for line in s['after']):
+                errors.append(f'{s["id"]}: "after" needs at least one non-blank captured line')
             for line in s.get('before', []) + s['after']:
                 if norm(line) and norm(line) not in lines:
                     errors.append(f'{s["id"]}: shown value is not a complete line of captured output: {line.strip()!r}')
@@ -475,11 +507,11 @@ def split_caption(text, width=42):
     return ['\n'.join(lines[i:i + 2]) for i in range(0, len(lines), 2)]
 
 
-SRT_LITERAL = str.maketrans({'<': '\uff1c', '>': '\uff1e', '{': '\uff5b', '}': '\uff5d'})
+SRT_LITERAL = str.maketrans({'<': '\uff1c', '>': '\uff1e', '{': '\uff5b', '}': '\uff5d', '\\': '\uff3c'})
 
 
 def srt_text(text):
-    """Cue text that SRT readers show literally: no <b>/<font> tags or {\\an8} overrides."""
+    """Cue text that SRT readers show literally: no <b>/<font> tags, {\\an8} overrides or \\N breaks."""
     return text.translate(SRT_LITERAL)
 
 
@@ -658,8 +690,9 @@ def report(errors, warnings):
 
 def guard_repo(errors, repo, outputs, allow):
     if repo and not allow:
+        root = repo_root(repo)
         for target in filter(None, outputs):
-            if inside(target, repo):
+            if inside(target, root):
                 errors.append(f'{target} is inside the target repo; write review output to a temp or explicit folder')
 
 
@@ -711,7 +744,7 @@ def main(argv=None):
         if args.cmd == 'srt':
             errors = []
             guard_repo(errors, args.repo, [args.out], args.allow_repo_output)
-            check_outputs([args.out], [args.spec], args.force)
+            check_outputs([args.out], [args.spec, capture_path(spec, args.spec)], args.force)
             report(errors, [])
             if errors:
                 return 1
@@ -721,7 +754,7 @@ def main(argv=None):
         errors, warnings = check(spec, args.spec, getattr(args, 'repo', None))
         if args.cmd == 'render':
             guard_repo(errors, args.repo, [args.out, args.srt], args.allow_repo_output)
-            check_outputs([args.out, args.srt], [args.spec], args.force)
+            check_outputs([args.out, args.srt], [args.spec, capture_path(spec, args.spec)], args.force)
         report(errors, warnings)
         if errors:
             return 1
