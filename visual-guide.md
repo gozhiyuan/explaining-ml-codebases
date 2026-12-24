@@ -95,6 +95,11 @@ install a minimal TeX distribution if setup is authorized. Inspect stills from
 the start, each close-up and the end at full resolution. A frame captured
 mid-fade is normal. A misaligned row or an unreadable label is a defect.
 
+For a short narrated walkthrough of one real input moving through pipeline
+stages (onboarding, code review, design discussion), use the pipeline reel in
+[video-explainer-guide.md](video-explainer-guide.md). It shows code, captured
+values, source path and pipeline progress in a fixed three-zone frame.
+
 The trace player and its MP4 export show discrete text panels. Use them for
 state machines such as a scheduler, a cache or a request lifecycle, where each
 state is a list of facts. Use a data-driven scene for math and model internals.
@@ -290,7 +295,12 @@ for custom players. Check the actual iframe height to avoid clipped controls.
 For a finished video, `scripts/export_trace_video.mjs` renders the same states
 at explicit timestamps with Playwright, then encodes an MP4 with FFmpeg.
 It uses system fonts, fixed dimensions, no audio, and no autoplay. It refuses
-to overwrite an existing export. It currently exports discrete state changes,
+to overwrite an existing export. `--stills-dir DIR` saves storyboard PNGs
+instead (and the player's layout checks in `qa.json`) for inspection before
+the final render. A `render_trace.py` player has no storyboard, so it gets
+three stills per frame (start, middle and end): a 10-frame trace saves 30
+PNGs. Narration and subtitles for reels are added afterwards by
+`reel_audio.py`. It currently exports discrete state changes,
 not interpolated movement; use a custom animation or Manim for continuous
 motion. Generate a static poster/keyframes with the trace renderer.
 

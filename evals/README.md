@@ -36,7 +36,12 @@ PLAYWRIGHT_CHANNEL=chrome node tests/test_html_navigation.mjs
 # Or omit PLAYWRIGHT_CHANNEL to use Playwright's installed Chromium.
 ```
 
-This generates fresh synthetic Markdown fixtures and checks local/cross-document
+The reel storyboard regression in `tests/test_reel.py` runs the same way when
+Playwright is resolvable: `NODE_PATH=/path/to/visual-tools/node_modules
+PLAYWRIGHT_CHANNEL=chrome python -m unittest tests.test_reel -v`. Without
+Playwright it is skipped.
+
+The navigation test generates fresh synthetic Markdown fixtures and checks local/cross-document
 TOC links, encoded Unicode anchors, duplicate heading IDs, back navigation,
 diagram fit/zoom and mobile page width. It does not run models or validate video
 playback. CDN rendering libraries need network access. Pass `--artifacts /path/to/new-output`

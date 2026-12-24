@@ -5,6 +5,13 @@ licensed under MIT. Dependencies keep their own licenses and are not vendored.
 Generated rendering pages load marked, Mermaid, KaTeX and highlight.js from
 pinned CDN URLs. Manim Community, Playwright and FFmpeg are optional external
 tools; consult their upstream distribution terms when bundling these tools.
+Optional reel narration uses Kokoro-82M weights (Apache-2.0) through
+[kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) (MIT). kokoro-onnx
+depends on [phonemizer](https://pypi.org/project/phonemizer/) (GPL-3.0-or-later)
+and [espeakng-loader](https://github.com/thewh1teagle/espeakng-loader), which
+supplies the [eSpeak NG](https://github.com/espeak-ng/espeak-ng/blob/master/COPYING)
+library (GPL-3.0-or-later). `fetch_kokoro.py` downloads the weights only on
+request; none of these are bundled.
 
 Teaching inspiration includes [Aleksa Gordić's vLLM article](https://www.aleksagordic.com/blog/vllm)
 and [3b1b/videos](https://github.com/3b1b/videos). Their figures, scene code,
