@@ -75,13 +75,16 @@ it is small"). It copies the working tree (tracked files with their local
 edits, plus untracked files that are not ignored; no `.git`) into a temporary
 folder and runs the command there, with `PYTHONDONTWRITEBYTECODE=1`. Ignored
 inputs such as local data or weights are not copied: have the runner read them
-by absolute path. The capture records the command, commit, exit code and
+by absolute path. Symlinks into the repo point into the copy; symlinks leading
+outside it are left out and listed in the capture's `links_left_out`. The capture records the command, commit, exit code and
 stdout.
 
 As a second line of defence it fingerprints the original checkout before and
 after the run: HEAD, refs, `git status` including ignored files, the tracked
-diff, and the size and timestamp of every untracked or ignored file. Git runs
-with optional locks off, so the check does not touch the index. A changed
+diff, the repo's git config, `info/` and hooks, and the size and timestamp of
+every untracked or ignored file. Git runs with optional locks off, so the check
+does not touch the index, and with fsmonitor, external diff tools and filter
+drivers disabled, so no repo-configured command runs. A changed
 fingerprint or a git query that fails is an error. `--in-place` runs in the
 original checkout instead (detection only, for code that needs `.git`). A
 folder that is not a git checkout needs `--allow-non-git`. In that case the
@@ -195,9 +198,10 @@ This saves two stills per stage (input state and output state) and
 `qa.json` into a new folder. The player's own checks fail the command when
 text is clipped, an element leaves the frame, zones overlap, the caption
 covers content, or code text has ligatures enabled. The browser runs with the
-Chromium sandbox when the platform supports it (otherwise it warns) and
-blocks every request that is not a local file, so export only players you
-generated. Then open every still at full size and check by eye what scripts
+Chromium sandbox; if it cannot start that way the export fails unless you pass
+`--no-sandbox`. The page is offline, service workers and WebSockets are
+blocked, requests that are not local files are refused and popups are closed.
+Export only players you generated. Then open every still at full size and check by eye what scripts
 cannot: a missing `?`, `:` or `-`; a ligature glyph in place of `->`; a label cut
 at a hyphen; output that does not match the narration. Fix the spec, render
 again, and save a fresh storyboard folder. Only then export:
