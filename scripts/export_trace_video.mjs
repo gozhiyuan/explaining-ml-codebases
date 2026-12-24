@@ -20,6 +20,9 @@
  *   storyboard  optional  array of beat times for stills; without it, the start,
  *                         middle and settled end of each of frameCount equal slices
  *   storyboardLabels optional  one label per storyboard time, copied to qa.json
+ *   qaSamples   optional  extra times where qa() runs without saving a still
+ *                         (beat starts, retirements and the intervals between)
+ *   qaLabels    optional  one label per qaSamples time
  *   qa()        optional  returns [{stage, element, problem}] for the shown state
  * Animation must be a pure function of t inside seek(t) (no clock or CSS
  * transitions), so every exported frame and still is reproducible.
@@ -115,7 +118,8 @@ try {
   await page.goto(pathToFileURL(path.resolve(input)).href);
   const trace = await page.evaluate(() => window.explainTrace && ({ duration: window.explainTrace.duration,
     width: window.explainTrace.width, height: window.explainTrace.height, storyboard: window.explainTrace.storyboard,
-    labels: window.explainTrace.storyboardLabels, frames: window.explainTrace.frameCount }));
+    labels: window.explainTrace.storyboardLabels, frames: window.explainTrace.frameCount,
+    checks: window.explainTrace.qaSamples, checkLabels: window.explainTrace.qaLabels }));
   if (!trace || !Number.isFinite(trace.duration) || trace.duration <= 0)
     throw new Error('Input must be a standalone player produced by render_trace.py or render_reel.py');
   await page.setViewportSize({ width: Math.max(992, Math.ceil(trace.width || 0) + 64), height: Math.ceil(trace.height) + 220 });
@@ -134,9 +138,17 @@ try {
       stillList.push({ still: file, time: t, ...beat });
       for (const item of qa) findings.push({ still: file, time: t, ...beat, ...item });
     }
-    await writeFile(path.join(stills, 'qa.json'), JSON.stringify({ stills: times.length, beats: stillList, findings }, null, 2) + '\n', { flag: 'wx' });
-    console.log(`Saved ${times.length} stills to ${stills}; ${findings.length} layout finding(s). Inspect every still before the final render.`);
-    for (const f of findings) console.error(`QA ${f.still} ${f.stage ?? ''} ${f.element}: ${f.problem}`);
+    // Extra QA points (no PNG): catch layout that only breaks between two stills.
+    const checks = Array.isArray(trace.checks) ? trace.checks.filter(t => Number.isFinite(t)) : [];
+    const checkLabels = Array.isArray(trace.checkLabels) && trace.checkLabels.length === checks.length ? trace.checkLabels.map(String) : null;
+    for (const [i, t] of checks.entries()) {
+      await page.evaluate(t => window.explainTrace.seek(t), t);
+      const qa = await page.evaluate(() => typeof window.explainTrace.qa === 'function' ? window.explainTrace.qa() : []);
+      for (const item of qa) findings.push({ still: null, time: t, ...(checkLabels ? { beat: checkLabels[i] } : {}), ...item });
+    }
+    await writeFile(path.join(stills, 'qa.json'), JSON.stringify({ stills: times.length, checks: checks.length, beats: stillList, findings }, null, 2) + '\n', { flag: 'wx' });
+    console.log(`Saved ${times.length} stills to ${stills} and checked ${checks.length} more beats; ${findings.length} layout finding(s). Inspect every still before the final render.`);
+    for (const f of findings) console.error(`QA ${f.still ?? f.beat ?? f.time} ${f.stage ?? ''} ${f.element}: ${f.problem}`);
     if (findings.length) process.exitCode = 1;
   } else {
     scratch = await mkdtemp(path.join(tmpdir(), 'explain-trace-'));

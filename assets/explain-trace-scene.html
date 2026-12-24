@@ -1,9 +1,15 @@
 <!doctype html>
 <!-- Tier 2 template: a bespoke, self-contained scene for export_trace_video.mjs.
-     Copy it outside the target repo, replace DATA with values printed by your
-     captured run, and redraw seek(). Rules: no network, no clock; every pixel
-     is a pure function of t inside seek(t). Spec strings go through
-     textContent only. The sample values come from a synthetic toy run. -->
+     Do not paste JSON into this file. Fill it with
+       render_reel.py scene explain-trace-scene.html --data data.json --timing timing.json \
+         --capture capture.json --stage <id> -o scene.html
+     which writes both JSON blocks with every "<" escaped (so captured text such
+     as </script> stays data) and checks every shown number against the capture.
+     The timing JSON is the same narration-timing/1 file that reel_audio.py tts
+     narrates, so captions and beat windows cannot drift from the voiceover.
+     Rules when you redraw seek(): no network, no clock; every pixel is a pure
+     function of t; spec strings go through textContent only. The sample values
+     below come from a synthetic toy run. -->
 <html lang="en"><head><meta charset="utf-8"><title>Scores become softmax weights</title>
 <style>
 html,body{margin:0;background:#e9edf2;font:16px/1.4 "Helvetica Neue",Arial,sans-serif;color:#172b45}
@@ -11,11 +17,12 @@ html,body{margin:0;background:#e9edf2;font:16px/1.4 "Helvetica Neue",Arial,sans-
 .mono,text{font-family:"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace;
  font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}
 h1{position:absolute;left:40px;top:28px;margin:0;font-size:30px}
-#note{position:absolute;left:40px;top:76px;font-size:20px;color:#3a4a5e}
+#note{position:absolute;left:40px;top:76px;font-size:20px;color:#3a4a5e;white-space:nowrap;overflow:hidden;max-width:700px}
 #formula{position:absolute;right:40px;top:30px;font-size:22px;background:#172b45;color:#fff;border-radius:10px;padding:10px 16px}
 svg{position:absolute;left:40px;top:130px;width:1200px;height:470px}
 #caption{position:absolute;left:40px;right:40px;bottom:28px;font-size:24px;text-align:center;color:#fff;
- background:rgba(23,43,69,.92);border-radius:8px;padding:8px 14px}
+ background:rgba(23,43,69,.92);border-radius:8px;padding:8px 14px;white-space:nowrap;overflow:hidden}
+#caption:empty{display:none}
 </style></head><body>
 <div id="scene" data-qa="scene">
  <h1 data-qa="title">Scores become softmax weights</h1>
@@ -26,16 +33,22 @@ svg{position:absolute;left:40px;top:130px;width:1200px;height:470px}
 </div>
 <script id="scene-data" type="application/json">
 {"labels": ["the", "cat", "sat"], "scores": ["1.0", "0.0", "1.0"], "weights": ["0.42", "0.16", "0.42"],
- "beats": [
-  {"until": 3, "note": "Raw scores sit on a number line.", "caption": "Each score is how well row zero matches a row."},
-  {"until": 7, "note": "Exponentiate and normalise: points become bars.", "caption": "Softmax turns scores into weights that sum to one."},
-  {"until": 10, "note": "The weights are ready for the weighted sum.", "caption": "Equal scores get equal weight; the low score shrinks."}]}
+ "morph": "weights",
+ "notes": {"scores": "Raw scores sit on a number line.", "weights": "Exponentiate and normalise: points become bars.",
+           "ready": "The weights are ready for the weighted sum."}}
+</script>
+<script id="scene-timing" type="application/json">
+{"schema": "narration-timing/1", "title": "Scores become softmax weights", "duration": 10,
+ "stages": [{"id": "scores", "narration": "Each score is how well row zero matches a row.", "start": 0.3, "end": 3.0},
+            {"id": "weights", "narration": "Softmax turns scores into weights that sum to one.", "start": 3.0, "end": 7.0},
+            {"id": "ready", "narration": "Equal scores get equal weight.", "start": 7.0, "end": 10.0}]}
 </script>
 <script>
 (() => {
-  const D = JSON.parse(document.getElementById('scene-data').textContent);
+  const read = id => JSON.parse(document.getElementById(id).textContent);
+  const D = read('scene-data'), T = read('scene-timing'), W = T.stages;
   const NS = 'http://www.w3.org/2000/svg', art = document.getElementById('art');
-  const duration = D.beats[D.beats.length - 1].until;
+  const duration = T.duration ?? W[W.length - 1].end;
   const clamp = x => Math.max(0, Math.min(1, x)), ease = x => x * x * (3 - 2 * x);
   const mk = (tag, attrs, text) => { const e = document.createElementNS(NS, tag);
     for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; art.append(e); return e; };
@@ -44,41 +57,55 @@ svg{position:absolute;left:40px;top:130px;width:1200px;height:470px}
     score: Number(D.scores[j]), weight: Number(D.weights[j]),
     bar: mk('rect', { fill: '#2d69bd', rx: 6 }),
     value: mk('text', { 'text-anchor': 'middle', 'font-size': 22, fill: '#172b45' }),
-    label: mk('text', { 'text-anchor': 'middle', 'font-size': 20, fill: '#6b7a8c', y: 440 }, label),
+    label: mk('text', { 'text-anchor': 'middle', 'font-size': 20, fill: '#6b7a8c' }, label),
   }));
+  // Equal scores sit on the same point: stack their labels so they never overlap.
+  items.forEach((it, j) => { it.tie = items.slice(0, j).filter(o => o.score === it.score).length; });
   const lo = Math.min(...items.map(i => i.score)), hi = Math.max(...items.map(i => i.score));
+  const morph = W.find(w => w.id === D.morph) || W[W.length - 1];
+  const at = t => W.find(w => t >= w.start && t < w.end) || null;
+  const lastStarted = t => [...W].reverse().find(w => t >= w.start) || W[0];
   function seek(t) {
     t = Math.max(0, Math.min(duration, t));
-    const beat = D.beats.find(b => t < b.until) || D.beats[D.beats.length - 1];
-    document.getElementById('note').textContent = beat.note;
-    document.getElementById('caption').textContent = beat.caption;
-    const m = ease(clamp((t - 3) / 4));            // the bespoke transition: points morph into bars
+    document.getElementById('note').textContent = D.notes[lastStarted(t).id] || '';
+    document.getElementById('caption').textContent = (at(t) || {}).narration || '';
+    const m = ease(clamp((t - morph.start) / (morph.end - morph.start)));  // the bespoke transition
     items.forEach((it, j) => {
-      const sx = 180 + (hi > lo ? (it.score - lo) / (hi - lo) : 0.5) * 840 + j * 18, bx = 300 + j * 300;
-      const x = sx + (bx - sx) * m, h = 14 + (it.weight * 700 - 14) * m, w = 14 + 86 * m;
+      const sx = 180 + (hi > lo ? (it.score - lo) / (hi - lo) : 0.5) * 840, bx = 300 + j * 300;
+      const x = sx + (bx - sx) * m, h = 14 + (it.weight * 700 - 14) * m, w = 14 + 86 * m, lift = m < 0.5 ? it.tie : 0;
       it.bar.setAttribute('x', (x - w / 2).toFixed(1)); it.bar.setAttribute('width', w.toFixed(1));
       it.bar.setAttribute('y', (400 - h).toFixed(1)); it.bar.setAttribute('height', h.toFixed(1));
-      it.value.setAttribute('x', x.toFixed(1)); it.value.setAttribute('y', (388 - h).toFixed(1));
-      it.value.textContent = m < 0.5 ? 's = ' + D.scores[j] : 'w = ' + D.weights[j];
-      it.label.setAttribute('x', x.toFixed(1));
+      it.value.setAttribute('x', x.toFixed(1)); it.value.setAttribute('y', (388 - h - 30 * lift).toFixed(1));
+      it.value.textContent = m < 0.5 ? 's = ' + D.scores[j] + ' (' + D.labels[j] + ')' : 'w = ' + D.weights[j];
+      it.label.setAttribute('x', x.toFixed(1)); it.label.setAttribute('y', (440 + 24 * lift).toFixed(1));
+      // Labels fade out while the points travel (their paths cross) and return on the bars.
+      const shown = m < 0.5 ? 1 - clamp(m / 0.15) : clamp((m - 0.9) / 0.1);
+      it.label.style.opacity = it.value.style.opacity = shown.toFixed(3);
     });
     return t;
   }
   function qa() {
-    const out = [], S = document.getElementById('scene').getBoundingClientRect();
+    const out = [], S = document.getElementById('scene').getBoundingClientRect(), add = (element, problem) => out.push({ stage: 'scene', element, problem });
     for (const e of document.querySelectorAll('[data-qa], #art text, #art rect')) {
-      const r = e.getBoundingClientRect(), name = e.dataset ? e.dataset.qa || e.tagName : e.tagName;
-      if (r.width && (r.left < S.left - 1 || r.right > S.right + 1 || r.top < S.top - 1 || r.bottom > S.bottom + 1))
-        out.push({ stage: 'scene', element: name, problem: 'outside the frame' });
-      if (e.scrollWidth > e.clientWidth + 1) out.push({ stage: 'scene', element: name, problem: 'clipped horizontally' });
+      const r = e.getBoundingClientRect(), name = e.dataset && e.dataset.qa || e.tagName;
+      if (r.width && (r.left < S.left - 1 || r.right > S.right + 1 || r.top < S.top - 1 || r.bottom > S.bottom + 1)) add(name, 'outside the frame');
+      if (e.scrollWidth > e.clientWidth + 1) add(name, 'clipped horizontally');
     }
-    if (getComputedStyle(document.getElementById('formula')).fontVariantLigatures !== 'none')
-      out.push({ stage: 'scene', element: 'formula', problem: 'font ligatures are not disabled' });
+    const texts = [...art.querySelectorAll('text')].filter(e => e.textContent && Number(getComputedStyle(e).opacity) > 0.05).map(e => e.getBoundingClientRect());
+    for (let a = 0; a < texts.length; a++) for (let b = a + 1; b < texts.length; b++) {
+      const A = texts[a], B = texts[b];
+      if (A.width && B.width && A.left < B.right - 1 && B.left < A.right - 1 && A.top < B.bottom - 1 && B.top < A.bottom - 1) { add('art', 'labels overlap'); a = texts.length; break; }
+    }
+    if (getComputedStyle(document.getElementById('formula')).fontVariantLigatures !== 'none') add('formula', 'font ligatures are not disabled');
     return out;
   }
+  // Stills at the start, middle and end of each narrated window, plus the morph quarters.
+  const board = W.flatMap(w => [[w.start + 0.05, w.id + ' start'], [(w.start + w.end) / 2, w.id + ' mid'], [w.end - 0.05, w.id + ' end']])
+    .concat([0.25, 0.75].map(k => [morph.start + k * (morph.end - morph.start), morph.id + ' morph ' + k * 100 + '%']))
+    .sort((a, b) => a[0] - b[0]);
   window.explainTrace = { duration, width: 1280, height: 720, seek, qa,
-    storyboard: [0.2, 2.8, 4.0, 5.0, 6.0, 7.4, 9.8],
-    storyboardLabels: ['scores', 'scores settled', 'morph 25%', 'morph 50%', 'morph 75%', 'weights', 'settled'] };
+    storyboard: board.map(b => b[0]), storyboardLabels: board.map(b => b[1]),
+    qaSamples: Array.from({ length: Math.ceil(duration * 4) }, (_, k) => k / 4), qaLabels: Array.from({ length: Math.ceil(duration * 4) }, (_, k) => 't=' + k / 4) };
   seek(0);
 })();
 </script></body></html>

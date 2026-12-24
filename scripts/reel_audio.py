@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
+import stat
 import shutil
 import subprocess
 import sys
@@ -32,8 +34,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_kokoro  # noqa: E402
-from render_reel import (ReelError, WORDS_PER_SECOND, check_outputs, inside, load, repo_root, publish, srt,  # noqa: E402
-                         timeline, write_output)
+from render_reel import (MAX_SECONDS, ReelError, check_outputs, inside, load_timing, repo_root, publish,  # noqa: E402
+                         srt, timeline, total_duration, write_output)
 
 RATE = 24000
 LEAD = 0.15        # seconds of silence before each stage's narration
@@ -53,63 +55,6 @@ for text, out in json.loads(jobs):
     with wave.open(out, "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(pcm)
 '''
-
-
-# ----------------------------------------------------------- timing spec
-
-TIMING_SCHEMA = 'narration-timing/1'
-TIMING_FIELDS = {'schema', 'title', 'duration', 'stages'}
-CUE_FIELDS = {'id', 'narration', 'start', 'end'}
-
-
-def _seconds(x, where, name):
-    if isinstance(x, bool) or not isinstance(x, (int, float)) or not x >= 0 or x == float('inf'):
-        raise ReelError(f'{where}: "{name}" must be a non-negative number of seconds')
-    return float(x)
-
-
-def load_timing(path):
-    """Load a reel spec, or a narration-timing/1 spec for narrating an existing video.
-
-    A timing spec lists stages with absolute [start, end) windows in seconds, in
-    order and without overlap; gaps stay silent. It needs no HTML player.
-    """
-    data = json.loads(Path(path).read_text())
-    if not isinstance(data, dict) or data.get('schema') != TIMING_SCHEMA:
-        return load(path)
-    extra = sorted(set(data) - TIMING_FIELDS)
-    if extra:
-        raise ReelError(f'timing spec: unknown field(s) {", ".join(extra)}')
-    stages = data.get('stages')
-    if not isinstance(stages, list) or not 1 <= len(stages) <= 40:
-        raise ReelError('timing spec: "stages" must list 1-40 narrated windows')
-    out, ids, prev = [], set(), 0.0
-    for i, st in enumerate(stages):
-        where = f'timing stage {i}'
-        if not isinstance(st, dict):
-            raise ReelError(f'{where}: must be an object')
-        extra = sorted(set(st) - CUE_FIELDS)
-        if extra:
-            raise ReelError(f'{where}: unknown field(s) {", ".join(extra)}')
-        sid, text = st.get('id'), st.get('narration')
-        if not isinstance(sid, str) or not sid.strip() or sid in ids:
-            raise ReelError(f'{where}: needs a unique "id" string')
-        if not isinstance(text, str) or not text.strip() or '\n' in text or not text.rstrip().endswith(('.', '?', '!')):
-            raise ReelError(f'{where}: "narration" must be one sentence-punctuated line')
-        start, end = _seconds(st.get('start'), where, 'start'), _seconds(st.get('end'), where, 'end')
-        if start < prev - 1e-9 or end <= start:
-            raise ReelError(f'{where}: windows must be in order, non-overlapping, with end after start')
-        words = len(text.split())
-        if words / (end - start) > WORDS_PER_SECOND:
-            raise ReelError(f'{sid}: {words} words in {end - start:g}s is too fast; widen the window or trim the narration')
-        ids.add(sid)
-        prev = end
-        out.append({'id': sid, 'narration': text, '_start': start, 'duration': end - start})
-    total = data.get('duration')
-    total = prev if total is None else _seconds(total, 'timing spec', 'duration')
-    if total < prev:
-        raise ReelError(f'timing spec: duration {total:g}s ends before the last window ({prev:g}s)')
-    return {'title': str(data.get('title', '')), 'stages': out, 'duration': total}
 
 
 # ---------------------------------------------------------------- engines
@@ -205,24 +150,33 @@ def read_wav(path):
 # --------------------------------------------------------------- assemble
 
 def assemble(segments, total, rate, out):
-    """Place mono 16-bit PCM segments at their start times in a silent track.
+    """Write mono 16-bit PCM segments at their start times into a silent track.
 
-    `segments` is a list of (start_seconds, pcm_bytes). Overlap is an error:
-    it means a narration runs past its stage.
+    `segments` is a list of (start_seconds, pcm_bytes). Silence is written in
+    one-second chunks, so memory stays bounded by the longest segment. Overlap
+    is an error: it means a narration runs past its stage.
     """
-    frames = round(total * rate)
-    track = bytearray(frames * 2)
-    end_prev = 0
-    for start, pcm in sorted(segments, key=lambda x: x[0]):
-        a = round(start * rate) * 2
-        if a < end_prev:
-            raise ReelError(f'narration at {start:.2f}s overlaps the previous stage')
-        if a + len(pcm) > len(track):
-            raise ReelError(f'narration at {start:.2f}s runs past the end of the reel')
-        track[a:a + len(pcm)] = pcm
-        end_prev = a + len(pcm)
+    if not 0 < total <= MAX_SECONDS:
+        raise ReelError(f'track length {total:g}s is outside 0-{MAX_SECONDS}s')
+    frames, pos, chunk = round(total * rate), 0, bytes(2 * rate)
+
+    def silence(n):
+        while n > 0:
+            w.writeframes(chunk[:2 * min(n, rate)])
+            n -= rate
+
     with wave.open(str(out), 'wb') as w:
-        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(bytes(track))
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+        for start, pcm in sorted(segments, key=lambda x: x[0]):
+            a = round(start * rate)
+            if a < pos:
+                raise ReelError(f'narration at {start:.2f}s overlaps the previous stage')
+            if a + len(pcm) // 2 > frames:
+                raise ReelError(f'narration at {start:.2f}s runs past the end of the reel')
+            silence(a - pos)
+            w.writeframes(pcm)
+            pos = a + len(pcm) // 2
+        silence(frames - pos)
 
 
 def temp_beside(out, suffix):
@@ -237,13 +191,14 @@ def tts(args):
     spec = load_timing(args.spec)
     check_outputs([args.out, args.cues, args.srt], [args.spec, args.video], args.force)
     windows = timeline(spec)
-    total = spec.get('duration', windows[-1][1])
+    total = total_duration(spec)
     if args.video:
-        if not shutil.which('ffprobe'):
-            raise ReelError('--video needs ffprobe to read the video length')
-        total = probe(args.video)[0]
+        total = video_duration(args.video)
         if windows[-1][1] > total + 0.05:
-            raise ReelError(f'the last window ends at {windows[-1][1]:g}s but {args.video.name} lasts {total:.2f}s')
+            raise ReelError(f'the last window ends at {windows[-1][1]:g}s but the picture in {args.video.name} '
+                            f'lasts {total:.2f}s')
+    if total > MAX_SECONDS:
+        raise ReelError(f'{total:g}s is longer than the {MAX_SECONDS}s narration limit; split the video')
     engine, files = pick_engine(args)
     if engine == 'none':
         print('No offline TTS engine available. Fallback: deliver the silent MP4 (or HTML player) with the .srt '
@@ -266,8 +221,12 @@ def tts(args):
                          'speech_start': round(start + LEAD, 3), 'speech_end': round(start + LEAD + speech, 3)})
         subtitles = srt(spec, [(c['speech_start'], c['speech_end']) for c in cues]) if args.srt else None
         wav_tmp = temp_beside(args.out, '.wav')
-        assemble(segments, total, RATE, wav_tmp)
-        publish(wav_tmp, args.out, args.force)
+        try:
+            assemble(segments, total, RATE, wav_tmp)
+            publish(wav_tmp, args.out, args.force)
+        finally:
+            if os.path.lexists(wav_tmp):
+                os.unlink(wav_tmp)
     voice = args.voice or ('af_heart' if engine == 'kokoro' else 'system default')
     meta = {'engine': engine, 'voice': voice, 'duration': total, 'cues': cues}
     if args.video:
@@ -364,10 +323,49 @@ def judge(duration, video_duration, mean, peak, onsets, cues, tolerance):
     return results, problems
 
 
+PROBE_TIMEOUT = 60
+
+
+def run_probe(cmd):
+    """Run ffprobe with a timeout so a hostile or huge file cannot stall the pipeline."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise ReelError(f'ffprobe took longer than {PROBE_TIMEOUT}s; remux the file to MP4 first') from None
+
+
+def video_duration(path):
+    """Duration of the first video stream (the one mux keeps) of a regular local file."""
+    path = Path(path)
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise ReelError(f'--video {path} must be a regular file')
+    except FileNotFoundError:
+        raise ReelError(f'--video {path} does not exist') from None
+    if not shutil.which('ffprobe'):
+        raise ReelError('--video needs ffprobe to read the video length')
+    done = run_probe(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file', '-select_streams', 'v:0',
+                      '-show_entries', 'stream=codec_type,duration', '-of', 'json', local(path)])
+    if done.returncode:
+        raise ReelError(f'ffprobe could not read {path.name}: {done.stderr.strip()[-300:]}')
+    try:
+        streams = json.loads(done.stdout).get('streams') or []
+    except ValueError:
+        streams = []
+    if not streams:
+        raise ReelError(f'{path.name} has no video stream')
+    try:
+        seconds = float(streams[0].get('duration'))
+    except (TypeError, ValueError):
+        seconds = float('nan')
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ReelError(f'{path.name} reports no video stream duration; remux it to MP4 first')
+    return seconds
+
+
 def probe(path):
-    done = subprocess.run(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file', '-show_entries',
-                           'stream=codec_type,codec_name,duration:format=duration', '-of', 'json', local(path)],
-                          capture_output=True, text=True)
+    done = run_probe(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file', '-show_entries',
+                      'stream=codec_type,codec_name,duration:format=duration', '-of', 'json', local(path)])
     if done.returncode:
         raise ReelError(f'ffprobe failed: {done.stderr.strip()[-300:]}')
     info = json.loads(done.stdout)
@@ -384,10 +382,11 @@ def verify(args):
         raise ReelError('no audio stream; a silent reel needs no audio check (deliver it with subtitles)')
     source = ['-protocol_whitelist', 'file', '-i', local(args.media)]
     vols = subprocess.run(['ffmpeg', '-hide_banner', '-nostats', *source, '-map', '0:a:0',
-                           '-af', 'volumedetect', '-f', 'null', '-'], capture_output=True, text=True).stderr
+                           '-af', 'volumedetect', '-f', 'null', '-'], capture_output=True, text=True,
+                          timeout=10 * PROBE_TIMEOUT).stderr
     sil = subprocess.run(['ffmpeg', '-hide_banner', '-nostats', *source, '-map', '0:a:0',
                           '-af', f'silencedetect=noise={args.noise}dB:d={args.min_silence}', '-f', 'null', '-'],
-                         capture_output=True, text=True).stderr
+                         capture_output=True, text=True, timeout=10 * PROBE_TIMEOUT).stderr
     mean, peak = parse_volume(vols)
     onsets = speech_onsets(parse_silence(sil))
     cues = json.loads(args.cues.read_text())['cues'] if args.cues else []

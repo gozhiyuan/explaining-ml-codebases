@@ -8,11 +8,39 @@ moves through the target repo's pipeline stages. See video-explainer-guide.md.
   check    validate a reel spec against that evidence and the layout limits
   render   write a standalone 3-zone HTML player (and optional .srt)
   srt      write subtitles from the narration and stage timing
+  ground   check every number in a JSON file against a capture (tiers 2 and 3)
+  scene    fill a bespoke scene template's JSON blocks HTML-safely (tier 2)
 
 The player exposes the same window.explainTrace API as render_trace.py, so
 export_trace_video.mjs can save storyboard stills or an MP4 from it.
 Outputs are never overwritten without --force. Exit codes: 0 success,
 1 error or failed check, 2 usage error.
+
+Stage "visual" reference (optional; every time is a fraction p of the stage, 0-1)
+  Timing fields, the same everywhere: "at" (default 0, at most 0.95), "span"
+  (default 0.15, 0.01-1) and, on math beats and diagram nodes, edges and
+  tokens, "until" (after "at"; the item fades out there). Code focus and
+  replace take "at" only; code reveal takes "at" and "span".
+  "visual": {"code": {...}, "math": {...}}  or  {"code": {...}, "diagram": {...}}
+    code     reveal {at, span}  types the code in (default: shown at once)
+             focus  [{at, line}]  moves the highlight to a 0-based code line
+             replace [{at, line, find, with}]  swaps text on that line in place
+    math     beats: 1-8 items, each with "kind", an optional "label" and timing:
+             formula  text
+             values   text: one whole line copied from the stage's output
+             bars     values (non-negative numbers), labels (same count)
+             matrix / heatmap  rows (1-6 rows of 1-6 cells), row_labels,
+                      col_labels, highlight_row, shape (e.g. "(3, 2)"; must
+                      match the rows and columns and be printed; no callout
+                      shape is shown without it). heatmap cells are numbers.
+             sum      terms [[weight, vector], ...], result
+    diagram  nodes [{id, label, x 0-740, y 0-200, style chip|text|value, at}]
+             edges [{from, to, at, span}]  tokens [{text, from, to, at, span}]
+             focus [{at, node}]
+  Grounding (check, ground and scene): every number shown - beat text, cells,
+  labels, shapes, node labels, tokens, and the numbers a code replacement adds
+  to its line - must equal a number printed in that stage's captured block.
+  Numbers are read with one lexer: 0.42, .25, 7., -0.5 and 1e-3 all count.
 """
 from __future__ import annotations
 
@@ -27,6 +55,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 WIDTH, HEIGHT = 1280, 720
@@ -326,34 +355,58 @@ def capture(repo, command, out, timeout, in_place=False, allow_non_git=False, fo
 # ------------------------------------------------------------------ check
 
 # ------------------------------------------------------------ visual beats
-# Optional per-stage motion. Every beat is timed in stage progress p (0-1), so
-# a frame at time t is a pure function of t. Unknown types and fields are errors.
+# Optional per-stage motion; the field reference is in the module docstring.
+# Every beat is timed in stage progress p (0-1), so a frame at time t is a pure
+# function of t. load() validates and normalizes "visual" once; unknown keys,
+# kinds and fields are errors.
 
 VISUAL_FIELDS = {
-    'code': {'type', 'reveal', 'focus', 'replace'},
-    'math': {'type', 'beats'},
-    'diagram': {'type', 'nodes', 'edges', 'tokens', 'focus'},
+    'code': {'reveal', 'focus', 'replace'},
+    'math': {'beats'},
+    'diagram': {'nodes', 'edges', 'tokens', 'focus'},
 }
 TIMED = {'at', 'span', 'until'}
+GRID_FIELDS = {'rows', 'row_labels', 'col_labels', 'highlight_row', 'shape'}
 BEAT_FIELDS = {
     'formula': {'text'},
     'values': {'text'},
     'bars': {'values', 'labels'},
-    'matrix': {'rows', 'row_labels', 'col_labels', 'highlight_row'},
-    'heatmap': {'rows', 'row_labels', 'col_labels', 'highlight_row'},
+    'matrix': GRID_FIELDS,
+    'heatmap': GRID_FIELDS,
     'sum': {'terms', 'result'},
 }
 NODE_STYLES = ('chip', 'text', 'value')
 DIAGRAM_W, DIAGRAM_H = 740, 200
 MATH_COLS = 68        # one canvas line at 18 px monospace
 MAX_BEATS = 8
-NUM_TOKEN = re.compile(r'(?<![\w.])-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?![\w.])')
+MAX_AT = 0.95         # latest start for any beat, node, edge, token, focus or replace
+SPAN = 0.15           # default build time for anything with a span
+
+# One numeric grammar for the schema and for grounding: 4, -0.5, .25, 7., 1e-3.
+# A token is a number not glued to a letter, digit, underscore or dot, so q0,
+# k_1 and 1.2.3 contain no numbers. Values are compared numerically.
+NUMBER = r'[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?'
+NUMBER_FULL = re.compile(NUMBER)
+# A token may end a sentence ("is 0.74.") but not run into more digits ("3.0.1").
+NUMBER_TOKEN = re.compile(r'(?<![\w.])' + NUMBER + r'(?!\w|\.\d)')
+
+
+def number_tokens(text):
+    return NUMBER_TOKEN.findall(text)
+
+
+def number_values(text):
+    return {float(t) for t in number_tokens(text)}
+
+
+def is_number(text):
+    return isinstance(text, str) and NUMBER_FULL.fullmatch(text) is not None
 
 
 def _obj(x, where, allowed, required=()):
     if not isinstance(x, dict):
         raise ReelError(f'{where}: must be an object')
-    extra = sorted(set(x) - allowed)
+    extra = sorted(map(str, set(x) - allowed))
     if extra:
         raise ReelError(f'{where}: unknown field(s) {", ".join(extra)}')
     for key in required:
@@ -390,12 +443,20 @@ def _strs(x, where, name, limit, lo, hi):
     return [_str(v, f'{where} {name}[{i}]', name, limit) for i, v in enumerate(_list(x, where, name, lo, hi))]
 
 
-def _timing(x, where, span=0.15):
-    at = _num(x.get('at', 0), where, 'at', 0, 0.95)
-    out = {'at': at, 'span': _num(x.get('span', span), where, 'span', 0.01, 1), 'until': None}
-    if x.get('until') is not None:
-        out['until'] = _num(x['until'], where, 'until', at + 0.01, 1)
+def _timing(x, where, span=SPAN, until=True):
+    """at (default 0, at most MAX_AT), span (default SPAN) and an optional until after at."""
+    at = _num(x.get('at', 0), where, 'at', 0, MAX_AT)
+    out = {'at': at, 'span': _num(x.get('span', span), where, 'span', 0.01, 1)}
+    if until:
+        out['until'] = None if x.get('until') is None else _num(x['until'], where, 'until', at + 0.01, 1)
     return out
+
+
+def _kind(x, where, name, allowed):
+    kind = x.get(name) if isinstance(x, dict) else None
+    if not isinstance(kind, str) or kind not in allowed:
+        raise ReelError(f'{where}: "{name}" must be one of {", ".join(allowed)}')
+    return kind
 
 
 def _grid(b, where, numeric):
@@ -407,35 +468,32 @@ def _grid(b, where, numeric):
         if cols is not None and len(cells) != cols:
             raise ReelError(f'{where}: every row needs {cols} cells')
         cols = len(cells)
-        if numeric and any(not _is_number(c) for c in cells):
-            raise ReelError(f'{where}: heatmap cells must be numbers')
+        if numeric and not all(map(is_number, cells)):
+            raise ReelError(f'{where}: heatmap cells must be numbers such as 0.42, .5 or 1e-3')
         out.append(cells)
     labels = lambda key, n, limit: _strs(b[key], where, key, limit, n, n) if key in b else []
     hl = b.get('highlight_row')
+    shape = None
+    if 'shape' in b:  # shown in the callout only when declared; grounded like any other text
+        shape = _str(b['shape'], where, 'shape', 16)
+        dims = number_tokens(shape)
+        if len(dims) != 2 or [float(d) for d in dims] != [len(out), cols]:
+            raise ReelError(f'{where}: "shape" must state the grid\'s {len(out)} rows and {cols} columns, e.g. "({len(out)}, {cols})"')
     return {'rows': out, 'row_labels': labels('row_labels', len(out), 10), 'col_labels': labels('col_labels', cols, 8),
-            'highlight_row': None if hl is None else _int(hl, where, 'highlight_row', len(out))}
-
-
-def _is_number(text):
-    try:
-        return math.isfinite(float(text))
-    except ValueError:
-        return False
+            'highlight_row': None if hl is None else _int(hl, where, 'highlight_row', len(out)), 'shape': shape}
 
 
 def parse_beat(b, where):
-    kind = b.get('kind') if isinstance(b, dict) else None
-    if kind not in BEAT_FIELDS:
-        raise ReelError(f'{where}: "kind" must be one of {", ".join(BEAT_FIELDS)}')
+    kind = _kind(b, where, 'kind', BEAT_FIELDS)
     _obj(b, where, {'kind', 'label'} | TIMED | BEAT_FIELDS[kind])
-    out = {'kind': kind, **_timing(b, where, 0.2 if kind == 'sum' else 0.15),
+    out = {'kind': kind, **_timing(b, where, 0.2 if kind == 'sum' else SPAN),
            'label': _str(b['label'], where, 'label', 32) if 'label' in b else ''}
     if kind in ('formula', 'values'):
         out['text'] = _str(b.get('text'), where, 'text', MATH_COLS)
     elif kind == 'bars':
         out['values'] = _strs(b.get('values'), where, 'values', 8, 1, 8)
-        if any(not _is_number(v) or float(v) < 0 for v in out['values']):
-            raise ReelError(f'{where}: bar values must be non-negative numbers')
+        if not all(is_number(v) and float(v) >= 0 for v in out['values']):
+            raise ReelError(f'{where}: bar values must be non-negative numbers such as 0.42, .5 or 1e-3')
         out['labels'] = _strs(b['labels'], where, 'labels', 8, len(out['values']), len(out['values'])) if 'labels' in b else []
     elif kind in ('matrix', 'heatmap'):
         out.update(_grid(b, where, kind == 'heatmap'))
@@ -452,92 +510,94 @@ def sum_text(b):
     return ' + '.join(f'{w}·{v}' for w, v in b['terms']) + ' = ' + b['result']
 
 
+def _code(item, w, code):
+    _obj(item, w, VISUAL_FIELDS['code'])
+    reveal = None
+    if item.get('reveal') is not None:
+        reveal = _timing(_obj(item['reveal'], f'{w} reveal', {'at', 'span'}), f'{w} reveal', until=False)
+    focus = [{'at': _timing(_obj(f, w, {'at', 'line'}, ('line',)), w, until=False)['at'],
+              'line': _int(f['line'], w, 'line', len(code))} for f in _list(item.get('focus', []), w, 'focus', 0, 9)]
+    replace, lines = [], set()
+    for r in _list(item.get('replace', []), w, 'replace', 0, 9):
+        _obj(r, w, {'at', 'line', 'find', 'with'}, ('line', 'find', 'with'))
+        line = _int(r['line'], w, 'line', len(code))
+        find, new = _str(r['find'], w, 'find', CODE_COLS), _str(r['with'], w, 'with', 30)
+        if line in lines or find not in code[line]:
+            raise ReelError(f'{w}: each replace needs its own line and text found on that line')
+        if len(code[line].replace(find, new, 1)) > CODE_COLS:
+            raise ReelError(f'{w}: the replaced line would exceed {CODE_COLS} chars')
+        lines.add(line)
+        replace.append({'at': _timing(r, w, until=False)['at'], 'line': line, 'find': find, 'with': new})
+    return {'reveal': reveal, 'focus': sorted(focus, key=lambda f: f['at']), 'replace': replace}
+
+
+def _diagram(item, w):
+    _obj(item, w, VISUAL_FIELDS['diagram'])
+    nodes, ids = [], set()
+    for i, nd in enumerate(_list(item.get('nodes'), w, 'nodes', 1, 16)):
+        nw = f'{w} node {i}'
+        _obj(nd, nw, {'id', 'label', 'x', 'y', 'style'} | TIMED, ('id', 'label', 'x', 'y'))
+        nid = _str(nd['id'], nw, 'id', 24)
+        if nid in ids:
+            raise ReelError(f'{nw}: duplicate id {nid}')
+        ids.add(nid)
+        nodes.append({'id': nid, 'label': _str(nd['label'], nw, 'label', 18),
+                      'style': _kind(dict(nd, style=nd.get('style', 'chip')), nw, 'style', NODE_STYLES),
+                      'x': _num(nd['x'], nw, 'x', 0, DIAGRAM_W), 'y': _num(nd['y'], nw, 'y', 0, DIAGRAM_H),
+                      **_timing(nd, nw)})
+
+    def ref(v, ww, name):
+        if not isinstance(v, str) or v not in ids:
+            raise ReelError(f'{ww}: "{name}" must name a node id')
+        return v
+    edges = []
+    for i, e in enumerate(_list(item.get('edges', []), w, 'edges', 0, 24)):
+        ew = f'{w} edge {i}'
+        _obj(e, ew, {'from', 'to'} | TIMED, ('from', 'to'))
+        edges.append({'from': ref(e['from'], ew, 'from'), 'to': ref(e['to'], ew, 'to'), **_timing(e, ew)})
+    tokens = []
+    for i, k in enumerate(_list(item.get('tokens', []), w, 'tokens', 0, 8)):
+        kw = f'{w} token {i}'
+        _obj(k, kw, {'text', 'from', 'to'} | TIMED, ('text', 'from', 'to'))
+        tokens.append({'text': _str(k['text'], kw, 'text', 18), 'from': ref(k['from'], kw, 'from'),
+                       'to': ref(k['to'], kw, 'to'), **_timing(k, kw, 0.2)})
+    focus = [{'at': _timing(_obj(f, w, {'at', 'node'}, ('node',)), w, until=False)['at'],
+              'node': ref(f['node'], w, 'node')} for f in _list(item.get('focus', []), w, 'focus', 0, 16)]
+    return {'nodes': nodes, 'edges': edges, 'tokens': tokens, 'focus': sorted(focus, key=lambda f: f['at'])}
+
+
 def parse_visual(stage, where):
-    """Validate and normalize a stage's optional "visual" list."""
-    items = stage.get('visual', [])
-    if not isinstance(items, list):
-        raise ReelError(f'{where}: "visual" must be a list of primitives')
+    """Validate and normalize a stage's optional "visual" object (called once, by load)."""
+    item = stage.get('visual', {})
+    w = f'{where} visual'
+    _obj(item, w, set(VISUAL_FIELDS))
+    if 'math' in item and 'diagram' in item:
+        raise ReelError(f'{w}: use "math" or "diagram" in one stage, not both (split the stage)')
     out = {'code': None, 'math': None, 'diagram': None}
-    code = stage.get('code', [])
-    for n, item in enumerate(items):
-        w = f'{where} visual[{n}]'
-        kind = item.get('type') if isinstance(item, dict) else None
-        if kind not in VISUAL_FIELDS:
-            raise ReelError(f'{w}: "type" must be one of {", ".join(VISUAL_FIELDS)}')
-        if out[kind] is not None:
-            raise ReelError(f'{w}: only one {kind} primitive per stage')
-        _obj(item, w, VISUAL_FIELDS[kind])
-        if kind == 'code':
-            reveal = item.get('reveal')
-            if reveal is not None:
-                if not isinstance(reveal, list) or len(reveal) != 2:
-                    raise ReelError(f'{w}: "reveal" must be [start, end]')
-                a, b = (_num(x, w, 'reveal', 0, 1) for x in reveal)
-                if b <= a:
-                    raise ReelError(f'{w}: reveal end must come after its start')
-                reveal = [a, b]
-            focus = [{'at': _num(_obj(f, w, {'at', 'line'}, ('at', 'line'))['at'], w, 'at', 0, 1),
-                      'line': _int(f['line'], w, 'line', len(code))} for f in _list(item.get('focus', []), w, 'focus', 0, 9)]
-            replace, lines = [], set()
-            for r in _list(item.get('replace', []), w, 'replace', 0, 9):
-                _obj(r, w, {'at', 'line', 'find', 'with'}, ('line', 'find', 'with'))
-                line = _int(r['line'], w, 'line', len(code))
-                find, new = _str(r['find'], w, 'find', CODE_COLS), _str(r['with'], w, 'with', 30)
-                if line in lines or find not in code[line]:
-                    raise ReelError(f'{w}: each replace needs its own line and text found on that line')
-                if len(code[line].replace(find, new, 1)) > CODE_COLS:
-                    raise ReelError(f'{w}: the replaced line would exceed {CODE_COLS} chars')
-                lines.add(line)
-                replace.append({'at': _num(r.get('at', 0.5), w, 'at', 0, 1), 'line': line, 'find': find, 'with': new})
-            out['code'] = {'reveal': reveal, 'focus': sorted(focus, key=lambda f: f['at']),
-                           'replace': replace}
-        elif kind == 'math':
-            beats = _list(item.get('beats'), w, 'beats', 1, MAX_BEATS)
-            out['math'] = {'beats': [parse_beat(b, f'{w} beat {i}') for i, b in enumerate(beats)]}
-        else:
-            nodes, ids = [], set()
-            for i, nd in enumerate(_list(item.get('nodes'), w, 'nodes', 1, 16)):
-                nw = f'{w} node {i}'
-                _obj(nd, nw, {'id', 'label', 'x', 'y', 'style'} | TIMED, ('id', 'label', 'x', 'y'))
-                nid = _str(nd['id'], nw, 'id', 24)
-                if nid in ids:
-                    raise ReelError(f'{nw}: duplicate id {nid}')
-                ids.add(nid)
-                style = nd.get('style', 'chip')
-                if style not in NODE_STYLES:
-                    raise ReelError(f'{nw}: "style" must be one of {", ".join(NODE_STYLES)}')
-                nodes.append({'id': nid, 'label': _str(nd['label'], nw, 'label', 18), 'style': style,
-                              'x': _num(nd['x'], nw, 'x', 0, DIAGRAM_W), 'y': _num(nd['y'], nw, 'y', 0, DIAGRAM_H),
-                              **_timing(nd, nw)})
-            def ref(v, ww, name):
-                if not isinstance(v, str) or v not in ids:
-                    raise ReelError(f'{ww}: "{name}" must name a node id')
-                return v
-            edges = []
-            for i, e in enumerate(_list(item.get('edges', []), w, 'edges', 0, 24)):
-                ew = f'{w} edge {i}'
-                _obj(e, ew, {'from', 'to'} | TIMED, ('from', 'to'))
-                edges.append({'from': ref(e['from'], ew, 'from'), 'to': ref(e['to'], ew, 'to'), **_timing(e, ew)})
-            tokens = []
-            for i, k in enumerate(_list(item.get('tokens', []), w, 'tokens', 0, 8)):
-                kw = f'{w} token {i}'
-                _obj(k, kw, {'text', 'from', 'to'} | TIMED, ('text', 'from', 'to'))
-                tokens.append({'text': _str(k['text'], kw, 'text', 18), 'from': ref(k['from'], kw, 'from'),
-                               'to': ref(k['to'], kw, 'to'), **_timing(k, kw, 0.2)})
-            focus = [{'at': _num(_obj(f, w, {'at', 'node'}, ('at', 'node'))['at'], w, 'at', 0, 1),
-                      'node': ref(f['node'], w, 'node')} for f in _list(item.get('focus', []), w, 'focus', 0, 16)]
-            out['diagram'] = {'nodes': nodes, 'edges': edges, 'tokens': tokens,
-                              'focus': sorted(focus, key=lambda f: f['at'])}
-    if out['math'] and out['diagram']:
-        raise ReelError(f'{where}: use math or diagram in one stage, not both (split the stage)')
+    if 'code' in item:
+        out['code'] = _code(item['code'], f'{w}.code', stage.get('code', []))
+    if 'math' in item:
+        _obj(item['math'], f'{w}.math', VISUAL_FIELDS['math'], ('beats',))
+        beats = _list(item['math']['beats'], f'{w}.math', 'beats', 1, MAX_BEATS)
+        out['math'] = {'beats': [parse_beat(b, f'{w}.math beat {i}') for i, b in enumerate(beats)]}
+    if 'diagram' in item:
+        out['diagram'] = _diagram(item['diagram'], f'{w}.diagram')
     return out
 
 
-def shown_strings(visual):
-    """(where, text, whole_line) for every string a visual puts on screen."""
-    out = []
+def shown_strings(stage):
+    """(where, text, whole_line) for every string a stage's visual puts on screen.
+
+    For a code replacement the text is the numbers that the assembled line gains,
+    so "x = 12" with "2" replaced by "3" must ground 13, not just 3.
+    """
+    visual, out = stage['visual'], []
     if visual['code']:
-        out += [(f'code replace on line {r["line"]}', r['with'], False) for r in visual['code']['replace']]
+        code = stage.get('code', [])
+        for r in visual['code']['replace']:
+            old = code[r['line']]
+            gained = Counter(number_tokens(old.replace(r['find'], r['with'], 1))) - Counter(number_tokens(old))
+            out.append((f'code replace on line {r["line"]}', ' '.join(gained.elements()), False))
     for i, b in enumerate((visual['math'] or {}).get('beats', [])):
         w = f'math beat {i} ({b["kind"]})'
         out.append((w, b['label'], False))
@@ -549,6 +609,7 @@ def shown_strings(visual):
             out += [(w, v, False) for v in b['values'] + b['labels']]
         elif b['kind'] in ('matrix', 'heatmap'):
             out += [(w, c, False) for row in b['rows'] for c in row] + [(w, x, False) for x in b['row_labels'] + b['col_labels']]
+            out.append((w, b['shape'] or '', False))
         else:
             out += [(w, x, False) for t in b['terms'] for x in t] + [(w, b['result'], False)]
     d = visual['diagram']
@@ -556,6 +617,11 @@ def shown_strings(visual):
         out += [(f'diagram node {n["id"]}', n['label'], False) for n in d['nodes']]
         out += [(f'diagram token {k["text"]}', k['text'], False) for k in d['tokens']]
     return [x for x in out if x[1]]
+
+
+def ungrounded(text, captured):
+    """Number tokens in text whose value is not among the captured values."""
+    return [t for t in number_tokens(text) if float(t) not in captured]
 
 
 def output_at(visual):
@@ -598,7 +664,8 @@ def load(spec_path):
         hl = s.get('highlight', [])
         if not isinstance(hl, list) or any(isinstance(n, bool) or not isinstance(n, int) or not 0 <= n < len(s.get('code', [])) for n in hl):
             raise ReelError(f'{where}: highlight must list code line indexes')
-        parse_visual(s, where)
+        s['visual'] = parse_visual(s, where)
+        s['output_at'] = output_at(s['visual'])
     return spec
 
 
@@ -630,7 +697,10 @@ CAPTURE_FIELDS = {'schema': str, 'command': list, 'returncode': int, 'stdout': s
 
 
 def read_capture(spec_path, ref):
-    path = regular_file_under(Path(spec_path).parent, ref, 'capture')
+    return validate_capture(regular_file_under(Path(spec_path).parent, ref, 'capture'), ref)
+
+
+def validate_capture(path, ref):
     try:
         cap = json.loads(path.read_text())
     except ValueError as exc:
@@ -691,16 +761,15 @@ def check(spec, spec_path, repo=None):
             for line in s.get('before', []) + s['after']:
                 if norm(line) and norm(line) not in lines:
                     errors.append(f'{s["id"]}: shown value is not a complete line of captured output: {line.strip()!r}')
-            numbers = set(NUM_TOKEN.findall(text))
-            for where, shown, whole in shown_strings(parse_visual(s, s['id'])):
+            captured = number_values(text)
+            for where, shown, whole in shown_strings(s):
                 if whole:
                     if norm(shown) not in lines:
                         errors.append(f'{s["id"]}: {where} is not a complete line of captured output: {shown.strip()!r}')
                     continue
-                for tok in NUM_TOKEN.findall(shown):
-                    if tok not in numbers:
-                        errors.append(f'{s["id"]}: {where} shows {tok}, which is not a number in this stage\'s captured '
-                                      'output; print the intermediate in the runner')
+                for tok in ungrounded(shown, captured):
+                    errors.append(f'{s["id"]}: {where} shows {tok}, which is not a number in this stage\'s captured '
+                                  'output; print the intermediate in the runner')
     total = sum(s['duration'] for s in stages)
     if not 15 <= total <= 60:
         warnings.append(f'total duration {total:g}s; a pipeline reel works best at 15-60 s (use chapters for more)')
@@ -754,7 +823,7 @@ def check(spec, spec_path, repo=None):
 def ligature_report(spec):
     found = {}
     for s in spec['stages']:
-        for line in s.get('code', []) + s.get('before', []) + s['after'] + [x[1] for x in shown_strings(parse_visual(s, s['id']))]:
+        for line in s.get('code', []) + s.get('before', []) + s['after'] + [x[1] for x in shown_strings(s)]:
             for seq in LIGATURE_PRONE:
                 if seq in line:
                     found[seq] = found.get(seq, 0) + 1
@@ -764,12 +833,77 @@ def ligature_report(spec):
 # ------------------------------------------------------------------- srt
 
 def timeline(spec):
+    """(start, end, stage) windows: explicit for a narration-timing/1 spec, back to back for a reel."""
+    if spec.get('schema') == TIMING_SCHEMA:
+        return [(s['start'], s['end'], s) for s in spec['stages']]
     t, out = 0.0, []
     for s in spec['stages']:
-        t = s.get('_start', t)  # set only by reel_audio.load_timing for absolute windows
         out.append((t, t + s['duration'], s))
         t += s['duration']
     return out
+
+
+def total_duration(spec):
+    return spec['duration'] if spec.get('schema') == TIMING_SCHEMA else sum(s['duration'] for s in spec['stages'])
+
+
+# ----------------------------------------------------------- timing spec
+
+TIMING_SCHEMA = 'narration-timing/1'
+TIMING_FIELDS = {'schema', 'title', 'duration', 'stages'}
+CUE_FIELDS = {'id', 'narration', 'start', 'end'}
+MAX_SECONDS = 900     # narration track cap: 15 minutes of 24 kHz mono PCM is about 43 MB
+
+
+def _seconds(x, where, name):
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or not 0 <= x <= MAX_SECONDS:
+        raise ReelError(f'{where}: "{name}" must be a number of seconds from 0 to {MAX_SECONDS}')
+    return float(x)
+
+
+def load_timing(path):
+    """Load a reel spec, or a narration-timing/1 spec for narrating an existing video.
+
+    A timing spec lists stages with absolute [start, end) windows in seconds, in
+    order and without overlap; gaps stay silent. It needs no HTML player. The
+    normalized spec keeps "schema", so timeline() uses the explicit windows.
+    """
+    data = json.loads(Path(path).read_text())
+    if not isinstance(data, dict) or data.get('schema') != TIMING_SCHEMA:
+        return load(path)
+    return parse_timing(data)
+
+
+def parse_timing(data):
+    _obj(data, 'timing spec', TIMING_FIELDS)
+    stages = data.get('stages')
+    if not isinstance(stages, list) or not 1 <= len(stages) <= 40:
+        raise ReelError('timing spec: "stages" must list 1-40 narrated windows')
+    out, ids, prev = [], set(), 0.0
+    for i, st in enumerate(stages):
+        where = f'timing stage {i}'
+        _obj(st, where, CUE_FIELDS)
+        sid, text = st.get('id'), st.get('narration')
+        if not isinstance(sid, str) or not sid.strip() or sid in ids:
+            raise ReelError(f'{where}: needs a unique "id" string')
+        if not isinstance(text, str) or not text.strip() or '\n' in text or not text.rstrip().endswith(('.', '?', '!')):
+            raise ReelError(f'{where}: "narration" must be one sentence-punctuated line')
+        start, end = _seconds(st.get('start'), where, 'start'), _seconds(st.get('end'), where, 'end')
+        if start < prev - 1e-9 or end <= start:
+            raise ReelError(f'{where}: windows must be in order, non-overlapping, with end after start')
+        words = len(text.split())
+        if words / (end - start) > WORDS_PER_SECOND:
+            raise ReelError(f'{sid}: {words} words in {end - start:g}s is too fast; widen the window or trim the narration')
+        ids.add(sid)
+        prev = end
+        out.append({'id': sid, 'narration': text, 'start': start, 'end': end})
+    total = prev if data.get('duration') is None else _seconds(data['duration'], 'timing spec', 'duration')
+    if total < prev:
+        raise ReelError(f'timing spec: duration {total:g}s ends before the last window ({prev:g}s)')
+    title = data.get('title', '')
+    if not isinstance(title, str):
+        raise ReelError('timing spec: "title" must be a string')
+    return {'schema': TIMING_SCHEMA, 'title': title, 'stages': out, 'duration': total}
 
 
 def stamp(seconds):
@@ -910,7 +1044,7 @@ function locate(t){t=Math.max(0,Math.min(duration-1e-6,t));let i=D.stages.length
  return {i,p:clamp((t-starts[i])/D.stages[i].duration)}}
 function state(t){const {i,p}=locate(t),s=D.stages[i],v=s.visual,o={stage:i,id:s.id,p};
  o.output=prog(p,s.output_at,0.1);const c=v.code;
- o.typed=c&&c.reveal?clamp((p-c.reveal[0])/(c.reveal[1]-c.reveal[0])):1;
+ o.typed=c&&c.reveal?clamp((p-c.reveal.at)/c.reveal.span):1;
  o.focus=s.highlight;if(c)for(const f of c.focus)if(p>=f.at)o.focus=[f.line];
  o.swapped=c?c.replace.filter(r=>p>=r.at).map(r=>r.line):[];
  o.beats=v.math?v.math.beats.map(b=>vis(p,b)):[];
@@ -920,17 +1054,26 @@ function state(t){const {i,p}=locate(t),s=D.stages[i],v=s.visual,o={stage:i,id:s
  o.focusNode=null;if(d)for(const f of d.focus)if(p>=f.at)o.focusNode=f.node;
  o.formula=null;o.shape=null;
  if(v.math)for(const b of v.math.beats){if(p<b.at+b.span/2)continue;
-  if(b.kind==='formula')o.formula=b.text;if(b.kind==='matrix'||b.kind==='heatmap')o.shape=b.rows.length+' × '+b.rows[0].length}
+  if(b.kind==='formula')o.formula=b.text;if((b.kind==='matrix'||b.kind==='heatmap')&&b.shape)o.shape=b.shape}
  return o}
-function storyboard(){const out=[];D.stages.forEach((s,i)=>{const v=s.visual,mids=[],add=(at,span)=>mids.push(Math.min(0.95,at+span/2));
- if(v.code){if(v.code.reveal)add(v.code.reveal[0],v.code.reveal[1]-v.code.reveal[0]);for(const r of v.code.replace)add(r.at,0.02)}
- if(v.math)for(const b of v.math.beats)add(b.at,b.span);
- if(v.diagram)for(const x of [...v.diagram.nodes,...v.diagram.edges,...v.diagram.tokens])add(x.at,x.span);
- add(s.output_at,0.1);
- const u=[...new Set(mids.map(x=>Math.round(x*100)/100))].sort((a,b)=>a-b);
+// Stills: start, up to six mid-transform beats and the settled end per stage.
+// Checks: every start, midpoint, settle, retirement and fade-out boundary, plus
+// a point inside each interval between them, so short-lived overlap is caught.
+function storyboard(){const stills=[],checks=[];D.stages.forEach((s,i)=>{const v=s.visual,mids=[],marks=[0.02,0.97];
+ const timed=x=>{mids.push(Math.min(0.95,x.at+x.span/2));marks.push(x.at,x.at+x.span/2,x.at+x.span);
+  if(x.until!=null)marks.push(x.until,x.until+0.03,x.until+0.06)};
+ const instant=at=>{mids.push(Math.min(0.95,at+0.01));marks.push(at,at+0.01)};
+ if(v.code){if(v.code.reveal)timed(v.code.reveal);for(const r of v.code.replace)instant(r.at);for(const f of v.code.focus)instant(f.at)}
+ if(v.math)v.math.beats.forEach(timed);
+ if(v.diagram){[...v.diagram.nodes,...v.diagram.edges,...v.diagram.tokens].forEach(timed);for(const f of v.diagram.focus)instant(f.at)}
+ timed({at:s.output_at,span:0.1});
+ const r2=x=>Math.round(x*100)/100,u=[...new Set(mids.map(r2))].sort((a,b)=>a-b);
  const pick=u.length<=6?u:Array.from({length:6},(_,k)=>u[Math.round(k*(u.length-1)/5)]);
- for(const p of [0.02,...pick,0.97])out.push({t:starts[i]+p*s.duration,label:s.id+' p='+p.toFixed(2)})});
- return out}
+ for(const p of [0.02,...pick,0.97])stills.push({t:starts[i]+p*s.duration,label:s.id+' p='+p.toFixed(2)});
+ const m=[...new Set(marks.map(x=>Math.round(Math.max(0.001,Math.min(0.999,x))*1000)/1000))].sort((a,b)=>a-b);
+ const all=m.flatMap((x,k)=>k?[(m[k-1]+x)/2,x]:[x]);
+ for(const p of all)checks.push({t:starts[i]+p*s.duration,label:s.id+' p='+p.toFixed(3)})});
+ return {stills,checks}}
 return {starts,duration,locate,state,storyboard}}'''
 
 JS = r'''(()=>{const D=JSON.parse(document.getElementById('reel-data').textContent);const T=reelTiming(D);
@@ -971,11 +1114,10 @@ function diagram(d,cv){const svg=sv('svg',{viewBox:'0 0 '+D.diagram[0]+' '+D.dia
   const p=sv('path',{d:'M'+x1.toFixed(1)+' '+y1.toFixed(1)+'L'+x2.toFixed(1)+' '+y2.toFixed(1),pathLength:'1',class:'edge'});svg.append(p);edges.push(p)}
  for(const n of d.nodes){const g=sv('g',{}),b=box[n.id];let rect=null;
   if(n.style!=='text'){rect=sv('rect',{x:(n.x-b.w/2).toFixed(1),y:(n.y-b.h/2).toFixed(1),width:b.w.toFixed(1),height:b.h,rx:'8',class:'node '+n.style});g.append(rect)}
-  const t=sv('text',{x:n.x,y:n.y+6,'text-anchor':'middle',class:'ntext'});t.textContent=n.label;g.append(t);svg.append(g);nodes.push({g,rect,n})}
- for(const k of d.tokens){const g=sv('g',{class:'tok'}),w=k.text.length*10.4+18;
-  g.append(sv('rect',{x:(-w/2).toFixed(1),y:'-14',width:w.toFixed(1),height:'28',rx:'14'}));
-  const t=sv('text',{x:'0',y:'6','text-anchor':'middle',class:'ntext'});t.textContent=k.text;g.append(t);svg.append(g);
-  tokens.push({g,a:box[k.from],b:box[k.to]})}
+  const t=sv('text',{x:n.x,y:n.y+6,'text-anchor':'middle',class:'ntext'});t.textContent=n.label;g.append(t);svg.append(g);nodes.push({g,rect,t,n})}
+ for(const k of d.tokens){const g=sv('g',{class:'tok'}),w=k.text.length*10.4+18,rect=sv('rect',{x:(-w/2).toFixed(1),y:'-14',width:w.toFixed(1),height:'28',rx:'14'});
+  g.append(rect);const t=sv('text',{x:'0',y:'6','text-anchor':'middle',class:'ntext'});t.textContent=k.text;g.append(t);svg.append(g);
+  tokens.push({g,rect,t,a:box[k.from],b:box[k.to]})}
  cv.append(svg);return {svg,edges,nodes,tokens}}
 function draw(i){const s=D.stages[i],v=s.visual,canvas=!!(v.math||v.diagram);cur=i;view={};
  scene.classList.toggle('visual',canvas);
@@ -988,6 +1130,8 @@ function draw(i){const s=D.stages[i],v=s.visual,canvas=!!(v.math||v.diagram);cur
  [...$('strip').children].forEach((li,j)=>li.className=j<i?'done':j===i?'active':'');
  const cv=$('canvas');cv.replaceChildren();$('canvasBox').style.display=canvas?'':'none';
  view.beats=v.math?v.math.beats.map(b=>beat(b,cv)):[];view.diagram=v.diagram?diagram(v.diagram,cv):null}
+// Chips follow the rendered label width, so a fallback font cannot spill out of its box.
+function fit(rect,text,cx,pad){const w=text.getBBox().width;if(w>0){rect.setAttribute('x',(cx-(w+pad)/2).toFixed(1));rect.setAttribute('width',(w+pad).toFixed(1))}}
 function apply(o){let budget=Math.round(view.chars*o.typed);
  view.lines.forEach((l,j)=>{l.span.className=o.focus.includes(j)?'hl':'';const parts=l.parts.slice(),on=l.r&&o.swapped.includes(j);
   if(on)parts[1]=l.r.with;let shown='';parts.forEach((x,k)=>{const n=Math.max(0,Math.min(x.length,budget));budget-=l.parts[k].length;
@@ -1001,10 +1145,10 @@ function apply(o){let budget=Math.round(view.chars*o.typed);
   if(x.items)x.items.forEach((e,k)=>e.style.opacity=Math.max(0,Math.min(1,a*x.items.length-k)).toFixed(3))});
  const d=view.diagram;if(d){d.nodes.forEach((x,j)=>{const a=o.nodes[j],n=x.n,k=(0.85+0.15*a).toFixed(3);
    x.g.style.opacity=a.toFixed(3);x.g.setAttribute('transform','translate('+n.x+' '+n.y+') scale('+k+') translate('+(-n.x)+' '+(-n.y)+')');
-   if(x.rect)x.rect.setAttribute('class','node '+n.style+(o.focusNode===n.id?' focus':''))});
+   if(x.rect){x.rect.setAttribute('class','node '+n.style+(o.focusNode===n.id?' focus':''));fit(x.rect,x.t,n.x,26)}});
   d.edges.forEach((p,j)=>{const e=o.edges[j];p.style.strokeDashoffset=(1-e.draw).toFixed(4);p.style.opacity=(e.draw>0?e.fade:0).toFixed(3);
    if(e.draw>=0.98)p.setAttribute('marker-end','url(#reel-arrow)');else p.removeAttribute('marker-end')});
-  d.tokens.forEach((x,j)=>{const k=o.tokens[j],X=x.a.x+(x.b.x-x.a.x)*k.along,Y=x.a.y+(x.b.y-x.a.y)*k.along;
+  d.tokens.forEach((x,j)=>{fit(x.rect,x.t,0,18);const k=o.tokens[j],X=x.a.x+(x.b.x-x.a.x)*k.along,Y=x.a.y+(x.b.y-x.a.y)*k.along;
    x.g.style.opacity=k.vis.toFixed(3);x.g.setAttribute('transform','translate('+X.toFixed(1)+' '+Y.toFixed(1)+')')})}
  const call=$('callout');call.style.display=o.formula||o.shape?'':'none';$('formula').textContent=o.formula||'';
  $('shape').textContent=o.shape?'shape '+o.shape:'';$('shape').style.display=o.shape?'':'none'}
@@ -1032,12 +1176,15 @@ function qa(){const out=[],box=e=>e.getBoundingClientRect(),id=D.stages[cur].id,
   if(e.offsetParent!==null&&(r.right>S.right+1||r.bottom>S.bottom+1))add(e.dataset.qa,'outside the frame')}
  const cvb=box($('canvas'));for(const e of scene.querySelectorAll('#canvas .beat')){const r=box(e);
   if(e.style.display!=='none'&&r.height&&r.bottom>cvb.bottom+1){add(e.dataset.qa,'beat runs past the canvas');break}}
+ if(view.diagram)for(const x of [...view.diagram.nodes,...view.diagram.tokens]){if(!x.rect)continue;const r=box(x.rect),q=box(x.t);
+  if(q.width&&(q.left<r.left-1||q.right>r.right+1)){add('diagram','diagram label wider than its chip');break}}
  if(view.diagram){const R=box(view.diagram.svg);for(const x of [...view.diagram.nodes.map(n=>n.g),...view.diagram.tokens.map(k=>k.g)]){const r=box(x);
    if(r.width&&(r.left<R.left-1||r.right>R.right+1||r.top<R.top-1||r.bottom>R.bottom+1)){add('diagram','diagram node outside the canvas');break}}}
  return out}
 const board=T.storyboard();
 window.explainTrace={duration:T.duration,width:D.width,height:D.height,frameCount:D.stages.length,seek,qa,state:T.state,
- storyboard:board.map(b=>b.t),storyboardLabels:board.map(b=>b.label)};
+ storyboard:board.stills.map(b=>b.t),storyboardLabels:board.stills.map(b=>b.label),
+ qaSamples:board.checks.map(b=>b.t),qaLabels:board.checks.map(b=>b.label)};
 seek(settled(0));})();'''
 
 
@@ -1049,12 +1196,11 @@ def changed_lines(before, after):
 def player_data(spec, captions=False):
     """The JSON the player reads: normalized stages, visual beats and frame size."""
     stages = []
-    for i, s in enumerate(spec['stages']):
-        visual = parse_visual(s, f'stage {i}')
+    for s in spec['stages']:
         stages.append({k: s.get(k) for k in ('id', 'name', 'source', 'symbol', 'role', 'narration', 'duration')} |
                       {'code': s.get('code', []), 'highlight': s.get('highlight', []), 'before': s.get('before', []),
                        'after': s['after'], 'changed': s.get('changed', changed_lines(s.get('before', []), s['after'])),
-                       'visual': visual, 'output_at': output_at(visual)})
+                       'visual': s['visual'], 'output_at': s['output_at']})
     return {'stages': stages, 'width': WIDTH, 'height': HEIGHT, 'diagram': [DIAGRAM_W, DIAGRAM_H], 'captions': captions}
 
 
@@ -1079,12 +1225,64 @@ def render(spec, captions=False):
 </div>
 <div class="controls"><button id="prev">Previous</button><button id="play">Play</button><button id="next">Next</button>
 <label for="t">Time</label><input id="t" type="range" min="0" step="0.01" value="0"></div>'''
-    # Every "<" becomes < so source text such as <!-- or <script cannot change how the block parses.
-    payload = json.dumps(data, ensure_ascii=False).replace('<', '\\u003c')
+    # Every "<" becomes \u003c so source text such as <!-- or <script cannot change how the block parses.
+    payload = safe_json(data)
     css = CSS.replace('__W__', str(WIDTH)).replace('__H__', str(HEIGHT))
     return (f'<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{e(spec["title"])}</title><style>{css}</style></head><body>{body}'
             f'<script id="reel-data" type="application/json">{payload}</script><script>{TIMING_JS}\n{JS}</script></body></html>\n')
+
+
+# ---------------------------------------------------- tiers 2 and 3 helpers
+
+def safe_json(obj):
+    """JSON for a <script type="application/json"> block: every "<" becomes \\u003c,
+    so captured text such as </script>, <!-- or <script cannot end or change the block."""
+    return json.dumps(obj, ensure_ascii=False).replace('<', '\\u003c')
+
+
+def json_strings(obj, where='$'):
+    """(path, text) for every string value in a JSON document; numbers are layout or timing."""
+    if isinstance(obj, str):
+        yield where, obj
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from json_strings(v, f'{where}[{i}]')
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from json_strings(v, f'{where}.{k}')
+
+
+def capture_numbers(capture_file, stages):
+    """Numbers printed in the named stage blocks (all output when no stage is named)."""
+    cap = validate_capture(Path(capture_file), Path(capture_file).name)
+    if not stages:
+        return number_values(cap['stdout']), ['no --stage given: numbers are matched against all captured output']
+    blocks = stage_blocks(cap['stdout'])
+    missing = [x for x in stages if x not in blocks]
+    if missing:
+        raise ReelError(f'capture has no block for stage(s) {", ".join(missing)}')
+    return set().union(*(number_values(blocks[x]) for x in stages)), []
+
+
+def ground_errors(obj, captured):
+    return [f'{where} shows {tok}, which is not a number in the captured stage output'
+            for where, text in json_strings(obj) for tok in ungrounded(text, captured)]
+
+
+SCENE_BLOCK = '<script id="{}" type="application/json">'
+
+
+def fill_scene(template, blocks):
+    """Replace the content of each named JSON block in a bespoke scene template."""
+    for name, obj in blocks.items():
+        pattern = re.compile(re.escape(SCENE_BLOCK.format(name)) + r'(.*?)</script>', re.S)
+        found = pattern.findall(template)
+        if len(found) != 1:
+            raise ReelError(f'template needs exactly one {SCENE_BLOCK.format(name)} block')
+        payload = safe_json(obj)
+        template = pattern.sub(lambda m: SCENE_BLOCK.format(name) + '\n' + payload + '\n</script>', template, count=1)
+    return template
 
 
 # ------------------------------------------------------------------ main
@@ -1132,8 +1330,51 @@ def main(argv=None):
     s.add_argument('--repo', type=Path, help='target repo: refuse output inside it')
     s.add_argument('--allow-repo-output', action='store_true')
     s.add_argument('--force', action='store_true', help='replace an existing file')
+    g = sub.add_parser('ground', help='check every number in a JSON file (tier 2 scene data, tier 3 spec) against a capture')
+    g.add_argument('file', type=Path)
+    g.add_argument('--capture', type=Path, required=True)
+    g.add_argument('--stage', action='append', default=[], help='stage block to match (repeatable; default: all output)')
+    b = sub.add_parser('scene', help='fill a bespoke scene template with data and timing, HTML-safely')
+    b.add_argument('template', type=Path)
+    b.add_argument('-o', '--out', type=Path, required=True)
+    b.add_argument('--data', type=Path, required=True, help='JSON object for the scene-data block')
+    b.add_argument('--timing', type=Path, help='narration-timing/1 spec for the scene-timing block')
+    b.add_argument('--capture', type=Path, help='also ground every number in the data and timing strings')
+    b.add_argument('--stage', action='append', default=[])
+    b.add_argument('--repo', type=Path, help='target repo: refuse output inside it')
+    b.add_argument('--allow-repo-output', action='store_true')
+    b.add_argument('--force', action='store_true', help='replace an existing file')
     args = ap.parse_args(argv)
     try:
+        if args.cmd == 'ground':
+            captured, warnings = capture_numbers(args.capture, args.stage)
+            doc = json.loads(args.file.read_text())
+            errors = ground_errors(doc, captured)
+            report(errors, warnings)
+            if errors:
+                return 1
+            count = sum(len(number_tokens(t)) for _, t in json_strings(doc))
+            print(f'ok: {count} shown numbers in {args.file.name} are in the captured output')
+            return 0
+        if args.cmd == 'scene':
+            data = json.loads(args.data.read_text())
+            if not isinstance(data, dict):
+                raise ReelError('--data must hold a JSON object')
+            blocks = {'scene-data': data}
+            if args.timing:
+                blocks['scene-timing'] = parse_timing(json.loads(args.timing.read_text()))
+            errors, warnings = [], []
+            if args.capture:
+                captured, warnings = capture_numbers(args.capture, args.stage)
+                errors = ground_errors(blocks, captured)
+            guard_repo(errors, args.repo, [args.out], args.allow_repo_output)
+            check_outputs([args.out], [args.template, args.data, args.timing, args.capture], args.force)
+            report(errors, warnings)
+            if errors:
+                return 1
+            write_output(args.out, fill_scene(args.template.read_text(), blocks), args.force)
+            print(f'wrote {args.out}; export stills with export_trace_video.mjs --stills-dir and inspect them')
+            return 0
         if args.cmd == 'capture':
             command = args.command[1:] if args.command[:1] == ['--'] else args.command
             if not command:
