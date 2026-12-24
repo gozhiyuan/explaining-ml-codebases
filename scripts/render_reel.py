@@ -222,33 +222,35 @@ def copy_entry(src, dst, repo, dest, skipped):
         shutil.copy2(src, dst)
 
 
+def walk_entries(top):
+    """Files and links under top, never entering or listing a .git of any type
+    (a nested checkout's .git folder or its pointer file)."""
+    for d, dirs, files in os.walk(top):
+        dirs[:] = [x for x in dirs if x != '.git']
+        for n in files + [x for x in dirs if (Path(d) / x).is_symlink()]:
+            if n != '.git':
+                yield Path(d) / n
+
+
 def scratch_copy(repo, dest, git_repo):
     """Copy the working tree (tracked files with local edits, plus untracked
-    files that are not ignored) into dest. The original .git is not copied.
-    Returns the links that were left out because they point outside the repo."""
+    files that are not ignored) into dest. No .git folder or pointer file is
+    copied. Returns the links that were left out because they point outside
+    the repo."""
     skipped = []
     if git_repo:
         listed = git(repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard').split(b'\0')
-        entries = [Path(os.fsdecode(r)) for r in listed if r]
+        entries = [repo / os.fsdecode(r) for r in listed if r]
     else:
-        entries = [Path(os.path.relpath(Path(d) / n, repo)) for d, dirs, files in os.walk(repo)
-                   for n in files + [x for x in dirs if (Path(d) / x).is_symlink()]]
-    for rel in entries:
-        src = repo / rel
-        if not os.path.lexists(src):
-            continue  # deleted in the working tree
-        if src.is_dir() and not src.is_symlink():  # e.g. a submodule
-            for d, dirs, files in os.walk(src):
-                dirs[:] = [x for x in dirs if x != '.git']
-                for n in files + [x for x in dirs if (Path(d) / x).is_symlink()]:
-                    sub = Path(d) / n
-                    out = Path(dest) / sub.relative_to(repo)
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    copy_entry(sub, out, repo, dest, skipped)
-            continue
-        out = Path(dest) / rel
-        out.parent.mkdir(parents=True, exist_ok=True)
-        copy_entry(src, out, repo, dest, skipped)
+        entries = list(walk_entries(repo))
+    for src in entries:
+        if '.git' in src.relative_to(repo).parts or not os.path.lexists(src):
+            continue  # git metadata, or deleted in the working tree
+        subs = walk_entries(src) if src.is_dir() and not src.is_symlink() else [src]  # a folder is a submodule
+        for item in subs:
+            out = Path(dest) / item.relative_to(repo)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            copy_entry(item, out, repo, dest, skipped)
     return skipped
 
 
@@ -389,8 +391,11 @@ def read_capture(spec_path, ref):
 
 def capture_path(spec, spec_path):
     """Resolved capture path for output guards, or None when it cannot be resolved."""
+    ref = spec.get('capture')
+    if not isinstance(ref, str) or not ref:
+        return None
     try:
-        return regular_file_under(Path(spec_path).parent, spec.get('capture') or '', 'capture')
+        return regular_file_under(Path(spec_path).parent, ref, 'capture')
     except (ReelError, OSError):
         return None
 

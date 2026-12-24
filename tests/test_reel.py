@@ -270,6 +270,30 @@ class Capture(ReelFixture):
         self.assertNotEqual(render_reel.repo_state(self.repo)['digest'], before)
         self.assertFalse(marker.exists())
 
+    def test_submodule_gitfile_with_absolute_gitdir_is_not_copied(self):
+        lib = self.root / 'lib'
+        lib.mkdir()
+        run = lambda *a, cwd=lib: subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com',
+                                                  '-c', 'protocol.file.allow=always', *a], cwd=cwd, check=True, capture_output=True)
+        run('init', '-q')
+        (lib / 'a.py').write_text('A = 1\n')
+        run('add', '.'); run('commit', '-qm', 'one')
+        run('submodule', 'add', '-q', str(lib), 'lib', cwd=self.repo)
+        run('commit', '-qm', 'sub', cwd=self.repo)
+        gitdir = self.repo / '.git' / 'modules' / 'lib'
+        (self.repo / 'lib' / '.git').write_text(f'gitdir: {gitdir}\n')  # a valid absolute pointer
+        config_before = (gitdir / 'config').read_bytes()
+        writer = ('import os, subprocess; print(os.path.lexists("lib/.git")); '
+                  'subprocess.run(["git", "-C", "lib", "config", "reel.marker", "1"], capture_output=True)')
+        out = self.out / 'sub.json'
+        result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', out,
+                             '--', sys.executable, '-c', writer)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(out.read_text())
+        self.assertEqual(record['stdout'].split(), ['False'])
+        self.assertTrue(record['repo_unchanged'])
+        self.assertEqual((gitdir / 'config').read_bytes(), config_before)
+
     def test_non_utf8_filter_names_are_neutralised(self):
         marker = self.root / 'raw-ran'
         with open(self.repo / '.git' / 'config', 'ab') as f:
@@ -278,6 +302,27 @@ class Capture(ReelFixture):
         (self.repo / 'toypipe' / 'pipeline.py').write_text(PIPELINE + '# edit\n')
         render_reel.repo_state(self.repo)
         self.assertFalse(marker.exists())
+
+    def test_nested_checkout_git_pointers_are_never_copied(self):
+        other = self.root / 'other-gitdir'
+        other.mkdir()
+        nested = self.repo / 'vendor'
+        nested.mkdir()
+        (nested / 'mod.py').write_text('X = 1\n')
+        (nested / '.git').write_text(f'gitdir: {other}\n')  # absolute pointer file
+        probe = 'import os; print(os.path.exists("vendor/mod.py"), os.path.lexists("vendor/.git"))'
+        for extra in ([], ['--allow-non-git']):
+            with self.subTest(extra=extra):
+                repo = self.repo
+                if extra:
+                    repo = self.root / 'plain'
+                    shutil.copytree(self.repo, repo, symlinks=True, ignore=shutil.ignore_patterns('.git'))
+                    (repo / 'vendor' / '.git').write_text(f'gitdir: {other}\n')
+                out = self.out / f'nested{len(extra)}.json'
+                result = self.script('render_reel.py', 'capture', '--repo', repo, '--out', out, *extra,
+                                     '--', sys.executable, '-c', probe)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(out.read_text())['stdout'].split(), ['True', 'False'])
 
     def test_capture_refuses_output_inside_repo(self):
         result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.repo / 'cap.json',
@@ -924,7 +969,7 @@ const page = {
 };
 const context = {
   async route(pattern) { log({ contextRoute: String(pattern), pages: this.pages }); },
-  async routeWebSocket() { log({ routeWebSocket: true }); },
+  ...(process.env.FAKE_OLD_PLAYWRIGHT ? {} : { async routeWebSocket() { log({ routeWebSocket: true }); } }),
   pages: 0,
   async newPage() { this.pages++; log({ newPage: true }); return page; },
   on() {},
@@ -1000,6 +1045,16 @@ class ExporterWithFakeTools(ReelFixture):
         names = [next(iter(c)) for c in calls]
         self.assertLess(names.index('routeWebSocket'), names.index('newPage'))
         self.assertTrue(next(c['launch'] for c in calls if 'launch' in c)['chromiumSandbox'])
+
+    def test_old_playwright_without_websocket_routing_is_refused(self):
+        result = self.export('--stills-dir', self.out / 'old', FAKE_OLD_PLAYWRIGHT='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Playwright 1.48', result.stderr)
+        self.assertNotIn({'newPage': True}, self.calls())
+
+    def test_capture_path_ignores_non_string_references(self):
+        for ref in (None, '', 3, ['capture.json']):
+            self.assertIsNone(render_reel.capture_path({'capture': ref}, self.out / 'reel.json'))
 
     def test_unsandboxed_launch_needs_the_explicit_flag(self):
         refused = self.export('--stills-dir', self.out / 'a', FAKE_NO_SANDBOX='1')

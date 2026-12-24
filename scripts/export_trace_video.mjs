@@ -92,7 +92,9 @@ try {
   const context = await browser.newContext({ viewport: { width: 992, height: 900 }, reducedMotion: 'reduce',
     offline: true, serviceWorkers: 'block', acceptDownloads: false });
   await context.route('**/*', route => /^(file|data|about):/.test(route.request().url()) ? route.continue() : route.abort());
-  if (typeof context.routeWebSocket === 'function') await context.routeWebSocket(/.*/, ws => ws.close());
+  if (typeof context.routeWebSocket !== 'function')
+    throw new Error('Playwright 1.48 or newer is needed to block WebSockets; upgrade the optional playwright package');
+  await context.routeWebSocket(/.*/, ws => ws.close());
   const page = await context.newPage();
   context.on('page', popup => { if (popup !== page) popup.close().catch(() => {}); });
   await page.goto(pathToFileURL(path.resolve(input)).href);

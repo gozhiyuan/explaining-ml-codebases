@@ -35,7 +35,8 @@ Helpers (stdlib-only Python unless noted):
 
 - `scripts/render_reel.py`: `capture`, `check`, `render`, `srt`.
 - `scripts/export_trace_video.mjs`: storyboard stills (`--stills-dir`) or MP4.
-  Needs Node.js, Playwright and a browser; MP4 also needs FFmpeg.
+  Needs Node.js, Playwright 1.48 or newer (for WebSocket blocking) and a
+  browser; MP4 also needs FFmpeg.
 - `scripts/reel_audio.py`: `tts`, `mux`, `verify`. Every engine is optional.
 - `scripts/fetch_kokoro.py`: opt-in download of pinned voice model files.
 
