@@ -246,6 +246,39 @@ class Capture(ReelFixture):
         render_reel.repo_state(self.repo)
         self.assertFalse(marker.exists())
 
+    def test_fingerprint_spawns_no_diff_inside_a_changed_submodule(self):
+        marker = self.root / 'sub-ran'
+        lib = self.root / 'lib'
+        lib.mkdir()
+        run = lambda *a, cwd=lib: subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com',
+                                                  '-c', 'protocol.file.allow=always', *a], cwd=cwd, check=True, capture_output=True)
+        run('init', '-q')
+        (lib / 'a.py').write_text('A = 1\n')
+        run('add', '.'); run('commit', '-qm', 'one')
+        run('submodule', 'add', '-q', str(lib), 'lib', cwd=self.repo)
+        run('commit', '-qm', 'sub', cwd=self.repo)
+        sub = self.repo / 'lib'
+        (sub / 'a.py').write_text('A = 2\n')
+        run('commit', '-qam', 'two', cwd=sub)
+        run('config', 'diff.mark.command', f'touch {marker}', cwd=sub)
+        (sub / '.gitattributes').write_text('*.py diff=mark\n')
+        run('add', '.gitattributes', cwd=sub); run('commit', '-qm', 'attrs', cwd=sub)
+        self.git('config', 'diff.submodule', 'diff')
+        before = render_reel.repo_state(self.repo)['digest']
+        self.assertFalse(marker.exists())
+        (sub / 'a.py').write_text('A = 3\n')  # a dirty submodule still changes the fingerprint
+        self.assertNotEqual(render_reel.repo_state(self.repo)['digest'], before)
+        self.assertFalse(marker.exists())
+
+    def test_non_utf8_filter_names_are_neutralised(self):
+        marker = self.root / 'raw-ran'
+        with open(self.repo / '.git' / 'config', 'ab') as f:
+            f.write(b'[filter "x\xff"]\n\tclean = touch ' + os.fsencode(marker) + b'; cat\n')
+        (self.repo / '.gitattributes').write_bytes(b'*.py filter=x\xff\n')
+        (self.repo / 'toypipe' / 'pipeline.py').write_text(PIPELINE + '# edit\n')
+        render_reel.repo_state(self.repo)
+        self.assertFalse(marker.exists())
+
     def test_capture_refuses_output_inside_repo(self):
         result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.repo / 'cap.json',
                              '--', sys.executable, '-c', 'print(1)')
@@ -873,6 +906,111 @@ class ExporterWithoutOptionalTools(ReelFixture):
         (self.out / 'story').mkdir()
         self.assertEqual(self.node(player, '--stills-dir', self.out / 'story').returncode, 2)
         self.assertEqual(self.node(player).returncode, 2)
+
+
+FAKE_PLAYWRIGHT = r"""
+const fs = require('fs');
+const log = e => fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(e) + '\n');
+const page = {
+  async goto(url) { log({ goto: url }); },
+  async evaluate(fn, arg) {
+    const src = fn.toString();
+    if (src.includes('window.explainTrace &&')) return { duration: 0.25, width: 1280, height: 720, storyboard: [0] };
+    if (src.includes('qa()')) return [];
+    return undefined;
+  },
+  async setViewportSize() {},
+  locator() { return { async screenshot({ path }) { fs.writeFileSync(path, 'png'); } }; },
+};
+const context = {
+  async route(pattern) { log({ contextRoute: String(pattern), pages: this.pages }); },
+  async routeWebSocket() { log({ routeWebSocket: true }); },
+  pages: 0,
+  async newPage() { this.pages++; log({ newPage: true }); return page; },
+  on() {},
+};
+module.exports.chromium = {
+  async launch(options) {
+    log({ launch: options });
+    if (options.chromiumSandbox && process.env.FAKE_NO_SANDBOX) throw new Error('No usable sandbox!');
+    return { async newContext(o) { log({ newContext: o }); return context; }, async close() {} };
+  },
+};
+"""
+
+
+@unittest.skipUnless(shutil.which('node'), 'needs Node.js')
+class ExporterWithFakeTools(ReelFixture):
+    """Exporter isolation and publishing, offline: a stub Playwright module and a stub ffmpeg."""
+
+    def setUp(self):
+        super().setUp()
+        mod = self.root / 'fake_modules' / 'playwright'
+        mod.mkdir(parents=True)
+        (mod / 'index.js').write_text(FAKE_PLAYWRIGHT)
+        self.bin = self.root / 'fake-bin'
+        self.bin.mkdir()
+        (self.bin / 'node').symlink_to(shutil.which('node'))
+        ffmpeg = self.bin / 'ffmpeg'
+        ffmpeg.write_text('#!/bin/sh\n[ "$2" = "-version" ] && exit 0\nfor last; do :; done\n'
+                          'printf partial > "$last"\n[ -n "$FAKE_RACE" ] && printf other > "$FAKE_RACE"\n'
+                          '[ -n "$FAKE_FFMPEG_FAIL" ] && exit 1\nexit 0\n')
+        ffmpeg.chmod(0o755)
+        self.player = self.out / 'player.html'
+        self.player.write_text('<html></html>')
+        self.log = self.root / 'calls.jsonl'
+
+    def export(self, *args, **env):
+        environ = dict(os.environ, PATH=str(self.bin), NODE_PATH=str(self.root / 'fake_modules'), FAKE_LOG=str(self.log), **env)
+        return subprocess.run([str(self.bin / 'node'), str(ROOT / 'scripts' / 'export_trace_video.mjs'), str(self.player),
+                               *map(str, args)], capture_output=True, text=True, env=environ, cwd=self.root)
+
+    def calls(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_mp4_is_published_only_after_success_and_never_replaces(self):
+        out = self.out / 'reel.mp4'
+        failed = self.export('-o', out, FAKE_FFMPEG_FAIL='1')
+        self.assertEqual(failed.returncode, 1)
+        self.assertFalse(out.exists())
+        self.assertEqual([p.name for p in self.out.iterdir() if p.name.startswith('.export-')], [])
+        ok = self.export('-o', out)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(out.read_text(), 'partial')
+        self.assertEqual([p.name for p in self.out.iterdir() if p.name.startswith('.export-')], [])
+        raced = self.out / 'raced.mp4'
+        race = self.export('-o', raced, FAKE_RACE=str(raced))  # another writer creates the name mid-export
+        self.assertEqual(race.returncode, 1)
+        self.assertIn('appeared during the export', race.stderr)
+        self.assertEqual(raced.read_text(), 'other')
+        out.write_text('keep')
+        again = self.export('-o', out)
+        self.assertEqual(again.returncode, 2)
+        self.assertEqual(out.read_text(), 'keep')
+
+    def test_requests_are_controlled_at_context_level_before_any_page(self):
+        result = self.export('--stills-dir', self.out / 'story')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        context = next(c['newContext'] for c in calls if 'newContext' in c)
+        self.assertTrue(context['offline'])
+        self.assertEqual(context['serviceWorkers'], 'block')
+        route = next(c for c in calls if 'contextRoute' in c)
+        self.assertEqual(route['pages'], 0)
+        names = [next(iter(c)) for c in calls]
+        self.assertLess(names.index('routeWebSocket'), names.index('newPage'))
+        self.assertTrue(next(c['launch'] for c in calls if 'launch' in c)['chromiumSandbox'])
+
+    def test_unsandboxed_launch_needs_the_explicit_flag(self):
+        refused = self.export('--stills-dir', self.out / 'a', FAKE_NO_SANDBOX='1')
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn('--no-sandbox', refused.stderr)
+        self.assertEqual([c['launch']['chromiumSandbox'] for c in self.calls() if 'launch' in c], [True])
+        self.log.unlink()
+        allowed = self.export('--stills-dir', self.out / 'b', '--no-sandbox', FAKE_NO_SANDBOX='1')
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertIn('sandbox disabled', allowed.stderr)
+        self.assertEqual([c['launch']['chromiumSandbox'] for c in self.calls() if 'launch' in c], [False])
 
 
 def playwright_available():

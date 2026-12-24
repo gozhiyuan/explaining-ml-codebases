@@ -84,8 +84,9 @@ after the run: HEAD, refs, `git status` including ignored files, the tracked
 diff, the repo's git config, `info/` and hooks, and the size and timestamp of
 every untracked or ignored file. Git runs with optional locks off, so the check
 does not touch the index, and with hooks, fsmonitor, external diff tools,
-filter drivers, submodule status and lazy fetches disabled, so no
-repo-configured command runs. Output guards use the checkout's root even when
+filter drivers, submodule diffs, lazy fetches and every transport disabled, so
+no repo-configured command runs. Each checked-out submodule is fingerprinted
+the same way on its own. Output guards use the checkout's root even when
 `--repo` names a subfolder, and the capture JSON counts as an input that no
 output may replace. A changed
 fingerprint or a git query that fails is an error. `--in-place` runs in the
