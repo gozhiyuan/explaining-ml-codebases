@@ -377,7 +377,7 @@ def main(argv=None):
             args.cues = args.cues or args.out.with_suffix('.cues.json')
         if args.cmd in ('tts', 'mux') and args.repo and not args.allow_repo_output:
             for target in filter(None, (args.out, getattr(args, 'cues', None), args.srt if args.cmd == 'tts' else None)):
-                if inside(target, repo_root(args.repo)):
+                if inside(target, args.repo) or inside(target, repo_root(args.repo)):
                     raise ReelError(f'{target} is inside the target repo; write review output to a temp or explicit folder')
         if args.cmd == 'tts':
             return tts(args)

@@ -46,8 +46,10 @@ class ReelError(ValueError):
     pass
 
 
-GIT_ENV = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0', 'GIT_NO_LAZY_FETCH': '1'}
+# GIT_ALLOW_PROTOCOL=none matches no transport and overrides every protocol.* setting.
+GIT_ENV = {'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0', 'GIT_NO_LAZY_FETCH': '1', 'GIT_ALLOW_PROTOCOL': 'none'}
 SAFE_GIT = ['-c', 'core.fsmonitor=false', '-c', 'diff.external=', '-c', 'diff.autoRefreshIndex=false',
+            '-c', 'diff.submodule=short',
             '-c', 'protocol.allow=never']
 NO_HOOKS = ['-c', 'core.hooksPath=/dev/null']
 
@@ -83,14 +85,10 @@ def is_git_repo(repo):
 
 def no_filters(repo):
     """Config overrides that blank every configured clean/smudge/process filter command."""
-    cmd = ['git', *SAFE_GIT, *NO_HOOKS, '-C', str(repo), 'config', '-z', '--name-only', '--get-regexp',
-           r'^filter\..*\.(clean|smudge|process|required)$']
-    done = subprocess.run(cmd, capture_output=True, timeout=60, env=dict(os.environ, **GIT_ENV))
-    if done.returncode == 1:
-        return []  # no filters configured
-    if done.returncode:
-        raise ReelError(f'git config failed: {done.stderr.decode(errors="replace").strip()[-300:]}')
-    keys = [os.fsdecode(k) for k in done.stdout.split(b'\0') if k]
+    # List every key and select in Python on raw bytes: no locale-dependent regex.
+    listed = git(repo, 'config', '-z', '--name-only', '--list')
+    ends = (b'.clean', b'.smudge', b'.process', b'.required')
+    keys = [os.fsdecode(k) for k in listed.split(b'\0') if k.startswith(b'filter.') and k.endswith(ends)]
     return [(k, 'false' if k.endswith('.required') else '') for k in keys]
 
 
@@ -120,10 +118,16 @@ def repo_state(repo):
     refs = git(repo, 'for-each-ref', '--format=%(refname) %(objectname)')
     status = git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching',
                  '--ignore-submodules=dirty', overrides=filters)
-    diff = git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--binary', 'HEAD',
+    diff = git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--submodule=short', '--ignore-submodules=dirty',
+               '--binary', 'HEAD',
                overrides=filters)
     h = hashlib.sha256(b'\0'.join([head.encode(), refs, status, diff]))
     git_dir_digest(repo, h)
+    # Submodule contents are skipped above (no helpers run inside them); fingerprint each one itself.
+    for entry in git(repo, 'ls-files', '-s', '-z').split(b'\0'):
+        if entry.startswith(b'160000 '):
+            sub = Path(repo) / os.fsdecode(entry.split(b'\t', 1)[1])
+            h.update(entry + b'\0' + (repo_state(sub)['digest'].encode() if (sub / '.git').exists() else b'not checked out'))
     for rel in sorted(filter(None, git(repo, 'ls-files', '-z', '--others').split(b'\0'))):
         try:
             st = os.lstat(os.path.join(os.fsdecode(repo), os.fsdecode(rel)))
@@ -134,11 +138,17 @@ def repo_state(repo):
 
 
 def repo_root(path):
-    """The git worktree root containing path, or path itself outside git."""
+    """The git worktree root containing path, or path itself outside git.
+
+    A reported root that does not contain path (for example via core.worktree)
+    is ignored, so the guard never shrinks below the folder the caller named.
+    """
+    path = Path(path).resolve()
     try:
-        return Path(os.fsdecode(git(path, 'rev-parse', '--show-toplevel').strip())).resolve()
+        top = Path(os.fsdecode(git(path, 'rev-parse', '--show-toplevel').strip())).resolve()
     except ReelError:
-        return Path(path).resolve()
+        return path
+    return top if inside(path, top) else path
 
 
 def inside(path, folder):
@@ -246,7 +256,7 @@ def capture(repo, command, out, timeout, in_place=False, allow_non_git=False, fo
     repo = Path(repo).resolve()
     git_repo = is_git_repo(repo)
     root = repo_root(repo) if git_repo else repo  # --repo may be a subfolder of the checkout
-    if inside(out, root):
+    if inside(out, root) or inside(out, repo):
         raise ReelError('write the capture outside the target repo; this mode must not change it')
     check_outputs([out], force=force)
     if not git_repo and not allow_non_git:
@@ -690,9 +700,9 @@ def report(errors, warnings):
 
 def guard_repo(errors, repo, outputs, allow):
     if repo and not allow:
-        root = repo_root(repo)
+        roots = (Path(repo).resolve(), repo_root(repo))
         for target in filter(None, outputs):
-            if inside(target, root):
+            if any(inside(target, root) for root in roots):
                 errors.append(f'{target} is inside the target repo; write review output to a temp or explicit folder')
 
 
