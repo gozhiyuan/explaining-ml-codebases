@@ -6,24 +6,50 @@
  * Usage: node export_trace_video.mjs player.html -o out.mp4 [--fps 12]
  *        node export_trace_video.mjs player.html --stills-dir storyboard/
  *        [--browser-channel chrome]
- * Stills mode writes still-NNN.png plus qa.json (the player's own layout
- * checks, when it provides window.explainTrace.qa) and exits 1 on findings.
+ * Stills mode needs a new folder; it writes still-NNN.png plus qa.json (the
+ * player's own layout checks) and exits 1 on findings.
+ * Exit codes: 0 success, 1 error or QA findings, 2 usage error.
+ *
+ * Player contract (window.explainTrace):
+ *   duration    required  total seconds, finite and > 0
+ *   height      required  scene height in CSS pixels
+ *   seek(t)     required  show the state at t seconds
+ *   width       optional  scene width in CSS pixels (default 992 viewport)
+ *   storyboard  optional  array of times for stills (default [0])
+ *   qa()        optional  returns [{stage, element, problem}] for the shown state
+ * The page must render into #scene and load nothing from the network; the
+ * exporter blocks every request that is not file:, data: or about:.
  */
 import { createRequire } from 'node:module';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
+
+class UsageError extends Error {}
 
 function run(command, args) {
   return new Promise((resolve, reject) => {
     const proc = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     let error = '';
     proc.stderr.on('data', chunk => { error = (error + chunk).slice(-4000); });
-    proc.on('error', reject);
+    proc.on('error', e => reject(e.code === 'ENOENT'
+      ? new Error(`${command} is not installed or not on PATH. MP4 export needs FFmpeg with libx264; deliver the HTML player (and --stills-dir stills) instead`)
+      : e));
     proc.on('close', code => code === 0 ? resolve() : reject(new Error(`${command} exited ${code}: ${error}`)));
   });
+}
+
+async function launch(chromium, channel) {
+  const options = { headless: true, chromiumSandbox: true, ...(channel ? { channel } : {}) };
+  try {
+    return await chromium.launch(options);
+  } catch (e) {
+    console.error(`WARN Chromium sandbox unavailable (${e.message.split('\n')[0]}); retrying without it. Export only players you generated.`);
+    return chromium.launch({ ...options, chromiumSandbox: false });
+  }
 }
 
 let browser, scratch;
@@ -38,25 +64,29 @@ try {
     else if (arg === '--fps') fps = Number(args.shift());
     else if (arg === '--browser-channel') {
       channel = args.shift();
-      if (!['chrome', 'msedge'].includes(channel)) throw new Error('--browser-channel must be chrome or msedge');
+      if (!['chrome', 'msedge'].includes(channel)) throw new UsageError('--browser-channel must be chrome or msedge');
     }
-    else throw new Error(`Unknown option: ${arg}`);
+    else throw new UsageError(`Unknown option: ${arg}`);
   }
   if (!input || !!output === !!stills || !Number.isInteger(fps) || fps < 1 || fps > 60)
-    throw new Error('Usage: node export_trace_video.mjs player.html (-o out.mp4 [--fps 12] | --stills-dir DIR); fps must be 1-60');
+    throw new UsageError('Usage: node export_trace_video.mjs player.html (-o out.mp4 [--fps 12] | --stills-dir DIR); fps must be 1-60');
+  if (!existsSync(input)) throw new UsageError(`Player not found: ${input}`);
   if (output && (path.extname(output).toLowerCase() !== '.mp4' || path.resolve(input) === path.resolve(output)))
-    throw new Error('Output must be a separate .mp4 file');
-  if (stills) {
-    await mkdir(stills, { recursive: true });
-    if ((await readdir(stills)).length) throw new Error('--stills-dir must be a new or empty folder');
-  }
-  if (output) await run('ffmpeg', ['-version']);
+    throw new UsageError('Output must be a separate .mp4 file');
+  if (output && existsSync(output)) throw new UsageError(`${output} exists; choose a new name`);
+  if (stills && existsSync(stills)) throw new UsageError('--stills-dir must name a new folder');
+  if (output) await run('ffmpeg', ['-hide_banner', '-version']);
   const require = createRequire(import.meta.url);
   let chromium;
   try { ({ chromium } = require('playwright')); }
-  catch { throw new Error('Install optional playwright and Chromium, or set NODE_PATH to an existing package directory; see visual-guide.md'); }
-  browser = await chromium.launch({ headless: true, ...(channel ? { channel } : {}) });
+  catch { throw new Error('Playwright is not installed. Install optional playwright and a browser, or set NODE_PATH to an existing package directory (see visual-guide.md). The HTML player remains usable on its own'); }
+  if (stills) {
+    await mkdir(path.dirname(path.resolve(stills)), { recursive: true });
+    await mkdir(stills, { mode: 0o700 });  // fails if it appeared meanwhile
+  }
+  browser = await launch(chromium, channel);
   const page = await browser.newPage({ viewport: { width: 992, height: 900 }, reducedMotion: 'reduce' });
+  await page.route('**/*', route => /^(file|data|about):/.test(route.request().url()) ? route.continue() : route.abort());
   await page.goto(pathToFileURL(path.resolve(input)).href);
   const trace = await page.evaluate(() => window.explainTrace && ({ duration: window.explainTrace.duration,
     width: window.explainTrace.width, height: window.explainTrace.height, storyboard: window.explainTrace.storyboard }));
@@ -75,7 +105,7 @@ try {
       const qa = await page.evaluate(() => typeof window.explainTrace.qa === 'function' ? window.explainTrace.qa() : []);
       for (const item of qa) findings.push({ still: file, time: t, ...item });
     }
-    await writeFile(path.join(stills, 'qa.json'), JSON.stringify({ stills: times.length, findings }, null, 2) + '\n');
+    await writeFile(path.join(stills, 'qa.json'), JSON.stringify({ stills: times.length, findings }, null, 2) + '\n', { flag: 'wx' });
     console.log(`Saved ${times.length} stills to ${stills}; ${findings.length} layout finding(s). Inspect every still before the final render.`);
     for (const f of findings) console.error(`QA ${f.still} ${f.stage ?? ''} ${f.element}: ${f.problem}`);
     if (findings.length) process.exitCode = 1;
@@ -86,16 +116,17 @@ try {
     for (let i = 0; i < count; i++) {
       await page.evaluate(t => window.explainTrace.seek(t), i / fps);
       await page.locator('#scene').screenshot({ path: path.join(scratch, `frame-${String(i).padStart(6, '0')}.png`) });
-  }
-  await mkdir(path.dirname(path.resolve(output)), { recursive: true });
-  // Refuse to overwrite an existing export; the caller can choose a new name.
-  await run('ffmpeg', ['-n', '-framerate', String(fps), '-i', path.join(scratch, 'frame-%06d.png'),
-    '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output]);
-  console.log(`Wrote ${output}`);
+    }
+    await mkdir(path.dirname(path.resolve(output)), { recursive: true });
+    // Local files only; refuse to overwrite an existing export.
+    await run('ffmpeg', ['-hide_banner', '-v', 'error', '-n', '-protocol_whitelist', 'file', '-framerate', String(fps),
+      '-i', path.join(scratch, 'frame-%06d.png'), '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264',
+      '-pix_fmt', 'yuv420p', '-movflags', '+faststart', path.resolve(output)]);
+    console.log(`Wrote ${output}`);
   }
 } catch (e) {
   console.error(`ERROR ${e.message}`);
-  process.exitCode = 1;
+  process.exitCode = e instanceof UsageError ? 2 : 1;
 } finally {
   if (browser) await browser.close();
   if (scratch) await rm(scratch, { recursive: true, force: true });
