@@ -726,8 +726,11 @@ class VisualReel(ReelFixture):
             '-.9': lambda s: beats(s).__setitem__(0, {'kind': 'formula', 'text': 'score_j = -.9 + q0 · k_j'}),
             '7.': lambda s: beats(s).__setitem__(0, {'kind': 'formula', 'text': 'score_j = 7. * q0 · k_j'}),
             '1e-3': lambda s: beats(s).__setitem__(0, {'kind': 'formula', 'text': 'eps = 1e-3'}),
+            # exact decimal comparison: these round to captured binary floats but are different numbers
+            '0.42000000000000001': lambda s: beats(s).__setitem__(0, {'kind': 'formula', 'text': 'w = 0.42000000000000001'}),
+            '1e-999': lambda s: beats(s).__setitem__(0, {'kind': 'formula', 'text': 'x = 1e-999 + 0.0'}),
             # a declared shape must be printed by the stage
-            'matrix) shows 2': lambda s: beats(s).append({'kind': 'matrix', 'rows': [['1.0', '0.0']], 'shape': '1 × 2', 'at': 0.7}),
+            'never prints the shape (1, 2)': lambda s: beats(s).append({'kind': 'matrix', 'rows': [['1.0', '0.0']], 'shape': '1 × 2', 'at': 0.7}),
             '0.5': lambda s: beats(s).append({'kind': 'heatmap', 'rows': [['0.42', '0.5']], 'at': 0.7}),
             '7': lambda s: beats(s).__setitem__(0, {'kind': 'formula', 'text': 'score_j = 7 * q0 · k_j'}),
         }
@@ -757,6 +760,9 @@ class VisualReel(ReelFixture):
             '"shape" must state': lambda s: s['stages'][0]['visual']['math']['beats'].append(
                 {'kind': 'matrix', 'rows': [['1.0', '0.0']], 'shape': '2 × 3'}),
             'numbers such as': lambda s: s['stages'][0]['visual']['math']['beats'][2]['values'].__setitem__(0, '0.4x'),
+            'at most 1e12': lambda s: s['stages'][0]['visual']['math']['beats'][2]['values'].__setitem__(0, '1e400'),
+            'at most 1e12 in size': lambda s: s['stages'][0]['visual']['math']['beats'].append(
+                {'kind': 'heatmap', 'rows': [['-1e400', '0.42']]}),
         }
         for needle, mutate in cases.items():
             with self.subTest(needle):
@@ -834,6 +840,27 @@ class VisualReel(ReelFixture):
             self.assertTrue(render_reel.is_number(good), good)
         for bad in ('0.4x', '', '1..2', 'e3', None, 3):
             self.assertFalse(render_reel.is_number(bad), bad)
+
+    def test_grounding_compares_exact_decimal_values(self):
+        captured = render_reel.number_values('0.42 9007199254740992 0 0.5')
+        shown = '0.42000000000000001 9007199254740993 1e-999 0.420 .42 4.2e-1 0.50 5e-1 0.0'
+        self.assertEqual(render_reel.ungrounded(shown, captured), ['0.42000000000000001', '9007199254740993', '1e-999'])
+
+    def test_declared_shape_must_match_a_printed_shape_in_order(self):
+        def matrix(rows, cols, shape):
+            return lambda s: s['stages'][0]['visual']['math']['beats'].append(
+                {'kind': 'matrix', 'rows': [['1.0'] * cols] * rows, 'shape': shape, 'at': 0.7})
+        printed = VISUAL_STDOUT.replace('scores [1.0, 0.0, 1.0]', 'shape (3, 2)\nscores [1.0, 0.0, 1.0]')
+
+        def errors(mutate):
+            _, path = self.visual_spec(mutate)
+            self.write_capture(printed)
+            return '\n'.join(render_reel.check(render_reel.load(path), path)[0])
+        self.assertEqual(errors(matrix(3, 2, '(3, 2)')), '')
+        self.assertEqual(errors(matrix(3, 2, '3 × 2')), '')  # another spelling of the same ordered shape
+        self.assertIn('never prints the shape (2, 3)', errors(matrix(2, 3, '(2, 3)')))  # transposed
+        self.assertEqual(render_reel.shape_pairs('torch.Size([3, 2]) (4, 5) 6x7 [1.0, 0.0] (1, 2, 3)'),
+                         {(3, 2), (4, 5), (6, 7)})
 
     def test_code_replacement_grounds_the_numbers_the_line_gains(self):
         stage_ = {'code': ['x = 12'], 'visual': {'code': {'replace': [{'at': 0.2, 'line': 0, 'find': '2', 'with': '3'}]},
@@ -916,6 +943,10 @@ class SceneTemplate(ReelFixture):
         d, t = self.files(timing={'schema': 'narration-timing/1', 'stages': [{'id': 'a', 'narration': 'One.', 'start': 3, 'end': 1}]})
         late = self.script('render_reel.py', 'scene', TEMPLATE, '-o', self.out / 'x.html', '--data', d, '--timing', t)
         self.assertEqual(late.returncode, 1)
+        d, t = self.files(timing={'stages': [{'id': 'a', 'narration': 'One.', 'start': 0, 'end': 2}]})
+        unnamed = self.script('render_reel.py', 'scene', TEMPLATE, '-o', self.out / 'x.html', '--data', d, '--timing', t)
+        self.assertEqual(unnamed.returncode, 1)
+        self.assertIn('"schema" must be "narration-timing/1"', unnamed.stderr)
         (self.out / 'scene.html').write_text('keep')
         exists = self.scene()
         self.assertEqual(exists.returncode, 1)
@@ -940,6 +971,17 @@ class SceneTemplate(ReelFixture):
         self.assertNotIn('shows 0.74', bad.stderr)
         wrong_stage = self.script('render_reel.py', 'ground', spec, '--capture', self.out / 'capture.json', '--stage', 'attend')
         self.assertIn('shows 0.74', wrong_stage.stderr)
+        # a timing spec: only its title and narration are on screen, not "narration-timing/1"
+        timing = self.out / 'scene-timing.json'
+        timing.write_text(json.dumps({'schema': 'narration-timing/1', 'title': 'Pooling', 'stages': [
+            {'id': 'mean', 'narration': 'Each column is averaged.', 'start': 0, 'end': 3}]}))
+        quiet = self.script('render_reel.py', 'ground', timing, '--capture', self.out / 'capture.json', '--stage', 'pool')
+        self.assertEqual(quiet.returncode, 0, quiet.stderr)
+        timing.write_text(json.dumps({'schema': 'narration-timing/1', 'title': 'Pooling 2 columns', 'stages': [
+            {'id': 'mean', 'narration': 'Each column is averaged.', 'start': 0, 'end': 3}]}))
+        titled = self.script('render_reel.py', 'ground', timing, '--capture', self.out / 'capture.json', '--stage', 'pool')
+        self.assertEqual(titled.returncode, 1)
+        self.assertIn('shows 2', titled.stderr)
         missing = self.script('render_reel.py', 'ground', spec, '--capture', self.out / 'capture.json', '--stage', 'nope')
         self.assertEqual(missing.returncode, 1)
         self.assertIn('no block for stage(s) nope', missing.stderr)

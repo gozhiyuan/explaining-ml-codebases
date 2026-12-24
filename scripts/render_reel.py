@@ -28,19 +28,24 @@ Stage "visual" reference (optional; every time is a fraction p of the stage, 0-1
     math     beats: 1-8 items, each with "kind", an optional "label" and timing:
              formula  text
              values   text: one whole line copied from the stage's output
-             bars     values (non-negative numbers), labels (same count)
+             bars     values (non-negative numbers up to 1e12), labels (same count)
              matrix / heatmap  rows (1-6 rows of 1-6 cells), row_labels,
                       col_labels, highlight_row, shape (e.g. "(3, 2)"; must
-                      match the rows and columns and be printed; no callout
-                      shape is shown without it). heatmap cells are numbers.
+                      match the rows and columns, and the stage must print
+                      that ordered shape, e.g. (3, 2), [3, 2] or 3x2; no
+                      callout shape is shown without it). heatmap cells are
+                      numbers up to 1e12 in size.
              sum      terms [[weight, vector], ...], result
     diagram  nodes [{id, label, x 0-740, y 0-200, style chip|text|value, at}]
              edges [{from, to, at, span}]  tokens [{text, from, to, at, span}]
              focus [{at, node}]
   Grounding (check, ground and scene): every number shown - beat text, cells,
-  labels, shapes, node labels, tokens, and the numbers a code replacement adds
-  to its line - must equal a number printed in that stage's captured block.
-  Numbers are read with one lexer: 0.42, .25, 7., -0.5 and 1e-3 all count.
+  labels, node labels, tokens, and the numbers a code replacement adds to its
+  line - must equal a number printed in that stage's captured block.
+  Numbers are read with one lexer (0.42, .25, 7., -0.5 and 1e-3 all count) and
+  compared as exact decimals: 0.5, 0.50 and 5e-1 are one value, while
+  0.42000000000000001 is not 0.42. For a narration-timing/1 spec, ground and
+  scene check only the title and narration, the text that reaches the screen.
 """
 from __future__ import annotations
 
@@ -56,6 +61,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 
 WIDTH, HEIGHT = 1280, 720
@@ -396,11 +402,32 @@ def number_tokens(text):
 
 
 def number_values(text):
-    return {float(t) for t in number_tokens(text)}
+    """Exact decimal values of the number tokens in text (no binary float rounding).
+
+    Equal values match in any spelling (0.5, 0.50, .5 and 5e-1 are one value),
+    but 0.42000000000000001 is not 0.42 and 9007199254740993 is not ...992.
+    """
+    return {Decimal(t) for t in number_tokens(text)}
 
 
 def is_number(text):
     return isinstance(text, str) and NUMBER_FULL.fullmatch(text) is not None
+
+
+MAX_DRAWN = 1e12  # bar and heatmap values must stay finite and exact enough to draw
+
+
+def is_drawable(text, minimum=-MAX_DRAWN):
+    return is_number(text) and minimum <= float(text) <= MAX_DRAWN
+
+
+# A shape as the code prints it: (3, 2), [3, 2], torch.Size([3, 2]), 3x2 or 3 × 2.
+SHAPE_TOKEN = re.compile(r'(?<![\w.])(?:[(\[]\s*(\d+)\s*,\s*(\d+)\s*,?\s*[)\]]|(\d+)\s*[x×]\s*(\d+)(?![\w.]))')
+
+
+def shape_pairs(text):
+    """Ordered (rows, cols) pairs printed as shapes in text."""
+    return {(int(m[0] or m[2]), int(m[1] or m[3])) for m in SHAPE_TOKEN.findall(text)}
 
 
 def _obj(x, where, allowed, required=()):
@@ -468,8 +495,8 @@ def _grid(b, where, numeric):
         if cols is not None and len(cells) != cols:
             raise ReelError(f'{where}: every row needs {cols} cells')
         cols = len(cells)
-        if numeric and not all(map(is_number, cells)):
-            raise ReelError(f'{where}: heatmap cells must be numbers such as 0.42, .5 or 1e-3')
+        if numeric and not all(map(is_drawable, cells)):
+            raise ReelError(f'{where}: heatmap cells must be numbers such as 0.42, .5 or 1e-3 (at most 1e12 in size)')
         out.append(cells)
     labels = lambda key, n, limit: _strs(b[key], where, key, limit, n, n) if key in b else []
     hl = b.get('highlight_row')
@@ -477,7 +504,7 @@ def _grid(b, where, numeric):
     if 'shape' in b:  # shown in the callout only when declared; grounded like any other text
         shape = _str(b['shape'], where, 'shape', 16)
         dims = number_tokens(shape)
-        if len(dims) != 2 or [float(d) for d in dims] != [len(out), cols]:
+        if len(dims) != 2 or [Decimal(d) for d in dims] != [len(out), cols]:
             raise ReelError(f'{where}: "shape" must state the grid\'s {len(out)} rows and {cols} columns, e.g. "({len(out)}, {cols})"')
     return {'rows': out, 'row_labels': labels('row_labels', len(out), 10), 'col_labels': labels('col_labels', cols, 8),
             'highlight_row': None if hl is None else _int(hl, where, 'highlight_row', len(out)), 'shape': shape}
@@ -492,8 +519,8 @@ def parse_beat(b, where):
         out['text'] = _str(b.get('text'), where, 'text', MATH_COLS)
     elif kind == 'bars':
         out['values'] = _strs(b.get('values'), where, 'values', 8, 1, 8)
-        if not all(is_number(v) and float(v) >= 0 for v in out['values']):
-            raise ReelError(f'{where}: bar values must be non-negative numbers such as 0.42, .5 or 1e-3')
+        if not all(is_drawable(v, 0) for v in out['values']):
+            raise ReelError(f'{where}: bar values must be non-negative numbers such as 0.42, .5 or 1e-3 (at most 1e12)')
         out['labels'] = _strs(b['labels'], where, 'labels', 8, len(out['values']), len(out['values'])) if 'labels' in b else []
     elif kind in ('matrix', 'heatmap'):
         out.update(_grid(b, where, kind == 'heatmap'))
@@ -609,7 +636,6 @@ def shown_strings(stage):
             out += [(w, v, False) for v in b['values'] + b['labels']]
         elif b['kind'] in ('matrix', 'heatmap'):
             out += [(w, c, False) for row in b['rows'] for c in row] + [(w, x, False) for x in b['row_labels'] + b['col_labels']]
-            out.append((w, b['shape'] or '', False))
         else:
             out += [(w, x, False) for t in b['terms'] for x in t] + [(w, b['result'], False)]
     d = visual['diagram']
@@ -621,7 +647,7 @@ def shown_strings(stage):
 
 def ungrounded(text, captured):
     """Number tokens in text whose value is not among the captured values."""
-    return [t for t in number_tokens(text) if float(t) not in captured]
+    return [t for t in number_tokens(text) if Decimal(t) not in captured]
 
 
 def output_at(visual):
@@ -770,6 +796,13 @@ def check(spec, spec_path, repo=None):
                 for tok in ungrounded(shown, captured):
                     errors.append(f'{s["id"]}: {where} shows {tok}, which is not a number in this stage\'s captured '
                                   'output; print the intermediate in the runner')
+            shapes = shape_pairs(text)
+            for i, beat in enumerate((s['visual']['math'] or {}).get('beats', [])):
+                if beat.get('shape'):
+                    pair = (len(beat['rows']), len(beat['rows'][0]))
+                    if pair not in shapes:
+                        errors.append(f'{s["id"]}: math beat {i} ({beat["kind"]}) shows shape {beat["shape"]!r}, but this stage '
+                                      f'never prints the shape {pair} in that order; print x.shape in the runner')
     total = sum(s['duration'] for s in stages)
     if not 15 <= total <= 60:
         warnings.append(f'total duration {total:g}s; a pipeline reel works best at 15-60 s (use chapters for more)')
@@ -876,6 +909,8 @@ def load_timing(path):
 
 def parse_timing(data):
     _obj(data, 'timing spec', TIMING_FIELDS)
+    if data.get('schema') != TIMING_SCHEMA:
+        raise ReelError(f'timing spec: "schema" must be "{TIMING_SCHEMA}"')
     stages = data.get('stages')
     if not isinstance(stages, list) or not 1 <= len(stages) <= 40:
         raise ReelError('timing spec: "stages" must list 1-40 narrated windows')
@@ -1265,6 +1300,18 @@ def capture_numbers(capture_file, stages):
     return set().union(*(number_values(blocks[x]) for x in stages)), []
 
 
+def shown_json(obj):
+    """The parts of a JSON document that appear on screen.
+
+    For a narration-timing/1 spec that is the title and each narration (ids,
+    times and the schema identifier are never shown); anything else counts whole.
+    """
+    if isinstance(obj, dict) and obj.get('schema') == TIMING_SCHEMA:
+        spec = parse_timing(obj)
+        return {'title': spec['title'], 'stages': [{'narration': st['narration']} for st in spec['stages']]}
+    return obj
+
+
 def ground_errors(obj, captured):
     return [f'{where} shows {tok}, which is not a number in the captured stage output'
             for where, text in json_strings(obj) for tok in ungrounded(text, captured)]
@@ -1348,7 +1395,7 @@ def main(argv=None):
     try:
         if args.cmd == 'ground':
             captured, warnings = capture_numbers(args.capture, args.stage)
-            doc = json.loads(args.file.read_text())
+            doc = shown_json(json.loads(args.file.read_text()))
             errors = ground_errors(doc, captured)
             report(errors, warnings)
             if errors:
@@ -1366,7 +1413,7 @@ def main(argv=None):
             errors, warnings = [], []
             if args.capture:
                 captured, warnings = capture_numbers(args.capture, args.stage)
-                errors = ground_errors(blocks, captured)
+                errors = ground_errors({k: shown_json(v) for k, v in blocks.items()}, captured)
             guard_repo(errors, args.repo, [args.out], args.allow_repo_output)
             check_outputs([args.out], [args.template, args.data, args.timing, args.capture], args.force)
             report(errors, warnings)
