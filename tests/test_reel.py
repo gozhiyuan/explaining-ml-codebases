@@ -72,6 +72,7 @@ class ReelFixture(unittest.TestCase):
         (self.repo / 'toypipe').mkdir(parents=True)
         (self.repo / 'toypipe' / '__init__.py').write_text('')
         (self.repo / 'toypipe' / 'pipeline.py').write_text(PIPELINE)
+        (self.repo / '.gitignore').write_text('cache/\n')
         self.git('init', '-q')
         self.git('add', '.')
         self.git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'fixture')
@@ -85,6 +86,15 @@ class ReelFixture(unittest.TestCase):
     def script(self, name, *args, env=None):
         return subprocess.run([sys.executable, str(ROOT / 'scripts' / name), *map(str, args)],
                               capture_output=True, text=True, env=env)
+
+    def write_capture(self, stdout, **fields):
+        record = {'schema': 'reel-capture/1', 'command': ['python', 'run.py'], 'returncode': 0, 'stdout': stdout,
+                  'repo_unchanged': True}
+        record.update(fields)
+        (self.out / 'capture.json').write_text(json.dumps(record))
+
+    def errors(self, spec_path):
+        return '\n'.join(render_reel.check(render_reel.load(spec_path), spec_path, self.repo)[0])
 
     def captured(self):
         result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.out / 'capture.json',
@@ -107,16 +117,59 @@ class ReelFixture(unittest.TestCase):
         return spec, path
 
 
+def porcelain(repo):
+    return subprocess.run(['git', '-C', str(repo), 'status', '--porcelain', '--ignored'], capture_output=True, text=True).stdout
+
+
 class Capture(ReelFixture):
-    def test_capture_records_real_output_and_leaves_repo_unchanged(self):
+    def test_capture_runs_in_a_scratch_copy_and_records_real_output(self):
         cap = self.captured()
         self.assertEqual(cap['returncode'], 0)
         self.assertTrue(cap['repo_unchanged'])
+        self.assertEqual(cap['ran_in'], 'scratch copy of the working tree')
         self.assertRegex(cap['commit'], r'^[0-9a-f]{40}$')
         self.assertIn('[3.5, 7.0]', cap['stdout'])
         self.assertEqual(cap['repo'], 'toyrepo')
-        status = subprocess.run(['git', '-C', str(self.repo), 'status', '--porcelain'], capture_output=True, text=True)
-        self.assertEqual(status.stdout, '')
+        self.assertEqual(porcelain(self.repo), '')
+
+    def test_scratch_copy_shields_the_original_including_ignored_files(self):
+        (self.repo / 'notes.txt').write_text('original notes\n')
+        (self.repo / 'toypipe' / 'pipeline.py').write_text(PIPELINE + '\nLOCAL_EDIT = 1\n')
+        before = porcelain(self.repo)
+        writer = ('import os, pathlib\n'
+                  'print(open("toypipe/pipeline.py").read().count("LOCAL_EDIT"))\n'
+                  'os.makedirs("cache", exist_ok=True); open("cache/blob.bin", "w").write("x")\n'
+                  'open("notes.txt", "a").write("changed")\n'
+                  'open("new.txt", "w").write("new")\n'
+                  'print(pathlib.Path(".git").exists())\n')
+        result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.out / 'capture.json',
+                             '--', sys.executable, '-c', writer)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cap = json.loads((self.out / 'capture.json').read_text())
+        self.assertEqual(cap['stdout'].split(), ['1', 'False'])  # sees local edits; no .git to commit into
+        self.assertFalse((self.repo / 'cache').exists())
+        self.assertFalse((self.repo / 'new.txt').exists())
+        self.assertEqual((self.repo / 'notes.txt').read_text(), 'original notes\n')
+        self.assertEqual(porcelain(self.repo), before)
+
+    def test_in_place_mode_detects_ignored_untracked_and_head_changes(self):
+        (self.repo / 'notes.txt').write_text('original notes\n')
+        commands = {
+            'ignored file': ['-c', 'import os; os.makedirs("cache", exist_ok=True); open("cache/x", "w").write("x")'],
+            'existing untracked file': ['-c', 'open("notes.txt", "a").write("more")'],
+        }
+        for label, command in commands.items():
+            with self.subTest(label):
+                result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.out / f'{label}.json',
+                                     '--in-place', '--', sys.executable, *command)
+                self.assertEqual(result.returncode, 1, label)
+                self.assertIn('original checkout changed', result.stderr)
+        result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.out / 'head.json', '--in-place',
+                             '--', 'git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q',
+                             '--allow-empty', '-m', 'empty')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('HEAD moved', result.stderr)
+        self.assertFalse(json.loads((self.out / 'head.json').read_text())['repo_unchanged'])
 
     def test_capture_refuses_output_inside_repo(self):
         result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.repo / 'cap.json',
@@ -125,15 +178,30 @@ class Capture(ReelFixture):
         self.assertIn('outside the target repo', result.stderr)
         self.assertFalse((self.repo / 'cap.json').exists())
 
-    def test_capture_flags_a_command_that_mutates_the_repo(self):
-        result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.out / 'capture.json',
-                             '--', sys.executable, '-c', 'open("scratch.txt", "w").write("x")')
+    def test_existing_capture_is_not_replaced_without_force(self):
+        self.captured()
+        args = ['capture', '--repo', self.repo, '--out', self.out / 'capture.json', '--', sys.executable, '-c', 'print(2)']
+        result = self.script('render_reel.py', *args)
         self.assertEqual(result.returncode, 1)
-        self.assertIn('changed the repo', result.stderr)
-        self.assertFalse(json.loads((self.out / 'capture.json').read_text())['repo_unchanged'])
-        _, path = self.spec()
-        check = self.script('render_reel.py', 'check', path)
-        self.assertIn('changed the target repo', check.stderr)
+        self.assertIn('exists', result.stderr)
+        self.assertEqual(self.script('render_reel.py', *args[:-4], '--force', *args[-4:]).returncode, 0)
+
+    def test_non_git_folder_needs_explicit_opt_in_and_is_reported_unverified(self):
+        plain = self.root / 'plain'
+        plain.mkdir()
+        (plain / 'run.py').write_text('print("== stage: a ==")\nprint(1)\n')
+        args = ['capture', '--repo', plain, '--out', self.out / 'capture.json']
+        refused = self.script('render_reel.py', *args, '--', sys.executable, 'run.py')
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn('not a git checkout', refused.stderr)
+        allowed = self.script('render_reel.py', *args, '--allow-non-git', '--', sys.executable, 'run.py')
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertIn('NOT verified', allowed.stderr)
+        self.assertIsNone(json.loads((self.out / 'capture.json').read_text())['repo_unchanged'])
+
+    def test_failed_git_queries_are_errors_not_unknowns(self):
+        with self.assertRaises(render_reel.ReelError):
+            render_reel.repo_state(self.root)
 
 
 class Check(ReelFixture):
@@ -152,14 +220,70 @@ class Check(ReelFixture):
         path.write_text(json.dumps(spec))
         result = self.script('render_reel.py', 'check', path)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("pool: shown value not in captured output: '[3.4, 7.0]'", result.stderr)
+        self.assertIn("pool: shown value is not a complete line of captured output: '[3.4, 7.0]'", result.stderr)
 
     def test_values_must_come_from_their_own_stage_block(self):
         self.captured()
         spec, path = self.spec()
         spec['stages'][0]['after'] = ['[3.5, 7.0]']  # real, but printed by the pool stage
         path.write_text(json.dumps(spec))
-        self.assertIn('tokenize: shown value not in captured output', self.script('render_reel.py', 'check', path).stderr)
+        self.assertIn('tokenize: shown value is not a complete line', self.script('render_reel.py', 'check', path).stderr)
+
+    def test_partial_scalar_matches_are_rejected(self):
+        spec, path = self.spec()
+        spec['stages'][0]['before'], spec['stages'][0]['after'] = ['12'], ['23']
+        path.write_text(json.dumps(spec))
+        self.write_capture('== stage: tokenize ==\n123\n== stage: embed ==\n[2, 5]\n[[2, 4], [5, 10]]\n'
+                           '== stage: pool ==\n[[2, 4], [5, 10]]\n[3.5,   7.0]\n')
+        errors = self.errors(path)
+        self.assertIn("'12'", errors)
+        self.assertIn("'23'", errors)
+        self.assertNotIn('pool', errors)  # whitespace is normalized, whole lines still match
+
+    def test_malformed_captures_are_rejected(self):
+        _, path = self.spec()
+        cases = {'null': None, '[]': [], 'missing stdout': {'schema': 'reel-capture/1', 'command': [], 'returncode': 0},
+                 'failed run': 1, 'string exit code': '0', 'wrong schema': 'other'}
+        for label, value in cases.items():
+            with self.subTest(label):
+                if label == 'failed run':
+                    self.write_capture('x', returncode=1)
+                elif label == 'string exit code':
+                    self.write_capture('x', returncode='0')
+                elif label == 'wrong schema':
+                    self.write_capture('x', schema='other')
+                else:
+                    (self.out / 'capture.json').write_text(json.dumps(value))
+                self.assertRegex(self.errors(path), r'capture')
+                render = self.script('render_reel.py', 'render', path, '-o', self.out / f'{len(label)}.html')
+                self.assertEqual(render.returncode, 1)
+
+    def test_missing_markers_fall_back_with_a_warning(self):
+        _, path = self.spec()
+        self.write_capture("'hi there'\n[2, 5]\n[[2, 4], [5, 10]]\n[3.5, 7.0]\n")
+        errors, warnings = render_reel.check(render_reel.load(path), path, self.repo)
+        self.assertEqual(errors, [])
+        self.assertIn('no "== stage: <id> ==" markers', '\n'.join(warnings))
+
+    def test_capture_and_source_paths_stay_inside_their_roots(self):
+        self.captured()
+        outside = self.root / 'outside.py'
+        outside.write_text('def tokenize(): pass\n')
+        (self.repo / 'linked.py').symlink_to(outside)
+        (self.out / 'linked.json').symlink_to(self.out / 'capture.json')
+        for capture_ref, expected in (('../outside.json', 'resolves outside'), ('/tmp/capture.json', 'relative path')):
+            with self.subTest(capture_ref):
+                _, path = self.spec(capture=capture_ref)
+                self.assertIn(expected, self.errors(path))
+        _, path = self.spec(capture='linked.json')  # a link inside the folder is fine
+        self.assertNotIn('capture', self.errors(path))
+        spec, path = self.spec()
+        spec['stages'][0]['source'] = '../outside.py'
+        spec['stages'][1]['source'] = 'linked.py'
+        path.write_text(json.dumps(spec))
+        errors = self.errors(path)
+        self.assertIn('tokenize: source ../outside.py resolves outside', errors)
+        self.assertIn('embed: source linked.py resolves outside', errors)
 
     def test_missing_capture_blocks_render(self):
         _, path = self.spec(capture=None)
@@ -175,16 +299,23 @@ class Check(ReelFixture):
         s[0]['code'] = ['x' * (render_reel.CODE_COLS + 1)]
         s[1]['code'] = ['\trows = embed(ids)']
         s[1]['narration'] = 'no final punctuation here'
+        s[1]['label'] = 'x' * 50
         s[2]['narration'] = ' '.join(['word'] * 40) + '.'
         s[2]['name'] = 'An exceptionally long stage title'
-        s[1]['label'] = 'x' * 50
         s[2]['source'] = 'toypipe/missing.py'
         path.write_text(json.dumps(spec))
-        errors, _ = render_reel.check(render_reel.load(path), path, self.repo)
-        text = '\n'.join(errors)
+        text = self.errors(path)
         for expected in ('code line 0 is 63 chars', 'has a tab', 'sentence punctuation', 'too fast; use >= 15s',
-                         'stage name is 33 chars', 'progress-strip label', 'not a file in the repo'):
+                         'stage name is 33 chars', 'progress-strip label', 'missing.py is not a regular file'):
             self.assertIn(expected, text)
+
+    def test_stages_too_short_to_read_are_rejected(self):
+        self.captured()
+        spec, path = self.spec()
+        spec['stages'][0]['duration'] = 0.4
+        spec['stages'][0]['narration'] = 'Tokens.'
+        path.write_text(json.dumps(spec))
+        self.assertIn('too short to read', self.errors(path))
 
     def test_spec_structure_errors(self):
         for bad, message in (({'title': 'x', 'stages': []}, '2-8 stages'),
@@ -214,11 +345,26 @@ class Render(ReelFixture):
         self.assertEqual(data['stages'][0]['code'][0], 'ids = tokenize(text)  # str -> list[int]')
         self.assertEqual(data['stages'][2]['changed'], [0])
         self.assertTrue(data['captions'])
-        for api in ('window.explainTrace', 'storyboard', 'qa', 'seek'):
+        for api in ('window.explainTrace', 'storyboard', 'qa', 'seek', 'caption covers content'):
             self.assertIn(api, page)
+        self.assertIn('.caption{grid-column:1/3;grid-row:3', page)  # captions get their own row
         self.assertNotIn(str(self.root), page)
         self.assertNotIn('<script src=', page)
         self.assertIn('Tokenize</li>', page)
+
+    def test_html_comment_and_script_text_in_snippets_stay_inert(self):
+        self.captured()
+        spec, path = self.spec()
+        spec['stages'][0]['code'] = ['<!-- ids = tokenize(text) -->', '</script><script>alert(1)</script>']
+        path.write_text(json.dumps(spec))
+        out = self.out / 'reel.html'
+        self.assertEqual(self.script('render_reel.py', 'render', path, '-o', out).returncode, 0)
+        page = out.read_text()
+        block = re.search(r'<script id="reel-data" type="application/json">(.*?)</script>', page, re.S).group(1)
+        self.assertNotIn('<', block)
+        self.assertEqual(page.count('<script'), 2)
+        self.assertNotIn('<!--', page)
+        self.assertEqual(self.payload(page)['stages'][0]['code'], spec['stages'][0]['code'])
 
     def test_html_escaping_of_titles(self):
         self.captured()
@@ -235,32 +381,75 @@ class Render(ReelFixture):
         result = self.script('render_reel.py', 'render', path, '-o', self.repo / 'docs' / 'reel.html', '--repo', self.repo)
         self.assertEqual(result.returncode, 1)
         self.assertIn('inside the target repo', result.stderr)
+        srt = self.script('render_reel.py', 'srt', path, '-o', self.repo / 'reel.srt', '--repo', self.repo)
+        self.assertEqual(srt.returncode, 1)
         self.assertFalse((self.repo / 'docs').exists())
-        status = subprocess.run(['git', '-C', str(self.repo), 'status', '--porcelain'], capture_output=True, text=True)
-        self.assertEqual(status.stdout, '')
+        self.assertEqual(porcelain(self.repo), '')
+
+    def test_outputs_are_never_overwritten_or_aliased_without_force(self):
+        self.captured()
+        _, path = self.spec()
+        out, subs = self.out / 'reel.html', self.out / 'reel.srt'
+        self.assertEqual(self.script('render_reel.py', 'render', path, '-o', out, '--srt', subs).returncode, 0)
+        for args, message in (([path, '-o', out], 'exists'), ([path, '-o', self.out / 'x.html', '--srt', subs], 'exists'),
+                              ([path, '-o', self.out / 'a.html', '--srt', self.out / 'a.html'], 'same file'),
+                              ([path, '-o', path, '--force'], 'also an input')):
+            with self.subTest(message=message, args=args[1:]):
+                result = self.script('render_reel.py', 'render', *args)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+        self.assertEqual(self.script('render_reel.py', 'srt', path, '-o', subs).returncode, 1)
+        self.assertEqual(json.loads(path.read_text())['title'], 'Toy pipeline: one sentence to one vector')
+        # --force replaces the directory entry; another hard link keeps its content.
+        outside = self.root / 'outside.html'
+        outside.write_text('keep me')
+        linked = self.out / 'linked.html'
+        os.link(outside, linked)
+        self.assertEqual(self.script('render_reel.py', 'render', path, '-o', linked, '--force').returncode, 0)
+        self.assertEqual(outside.read_text(), 'keep me')
+        self.assertIn('explainTrace', linked.read_text())
 
 
 class Subtitles(ReelFixture):
+    def assert_cues_valid(self, spec, cues):
+        windows = render_reel.timeline(spec)
+        for (a, b, text), nxt in zip(cues, cues[1:] + [None]):
+            self.assertLess(a, b)
+            self.assertTrue(any(s <= a and b <= e for s, e, _ in windows), (a, b))
+            if nxt:
+                self.assertLessEqual(b, nxt[0])
+            self.assertTrue(all(len(line) <= 42 for line in text.split('\n')))
+            self.assertLessEqual(len(text.split('\n')), 2)
+
     def test_cues_stay_inside_stage_windows_in_order(self):
         spec, _ = self.spec()
         spec['stages'][0]['narration'] = 'A longer sentence that has to wrap across more than two subtitle lines to test chunking.'
         cues = render_reel.parse_srt(render_reel.srt(spec))
         self.assertGreater(len(cues), 3)
-        windows = render_reel.timeline(spec)
-        for a, b, text in cues:
-            self.assertLess(a, b)
-            self.assertTrue(any(s <= a and b <= e + 1e-3 for s, e, _ in windows), (a, b))
-            self.assertTrue(all(len(line) <= 42 for line in text.split('\n')))
-            self.assertLessEqual(len(text.split('\n')), 2)
-        self.assertEqual([c[0] for c in cues], sorted(c[0] for c in cues))
+        self.assert_cues_valid(spec, cues)
         joined = ' '.join(c[2].replace('\n', ' ') for c in cues)
         self.assertTrue(joined.startswith(spec['stages'][0]['narration']))
 
-    def test_cues_follow_measured_speech_spans(self):
+    def test_short_stages_and_spans_never_spill_past_their_interval(self):
         spec, _ = self.spec()
-        cues = render_reel.parse_srt(render_reel.srt(spec, [(0.15, 2.0), (6.15, 7.5), (12.15, 14.0)]))
-        self.assertEqual(cues[0][0], 0.15)
-        self.assertEqual(cues[-1][1], 14.0)
+        for st in spec['stages']:
+            st['duration'] = 1.5
+            st['narration'] = 'One.'
+        cues = render_reel.parse_srt(render_reel.srt(spec))
+        self.assert_cues_valid(spec, cues)
+        spans = [(0.15, 1.2), (1.65, 2.5), (3.15, 4.4)]
+        cues = render_reel.parse_srt(render_reel.srt(spec, spans))
+        self.assertEqual([(a, b) for a, b, _ in cues], spans)
+        with self.assertRaisesRegex(render_reel.ReelError, 'too short'):
+            render_reel.srt(spec, [(0.15, 0.25), (1.65, 2.5), (3.15, 4.4)])
+
+    def test_subtitle_markup_is_neutralised(self):
+        spec, _ = self.spec()
+        spec['stages'][0]['narration'] = 'Use <b>bold</b>, <font color="red">x</font> and {\\an8} here.'
+        text = ''.join(c[2] for c in render_reel.parse_srt(render_reel.srt(spec)))
+        for raw in ('<', '>', '{', '}'):
+            self.assertNotIn(raw, text)
+        self.assertIn('＜b＞bold', text)
 
     def test_timestamp_format(self):
         self.assertEqual(render_reel.stamp(3725.0456), '01:02:05,046')
@@ -286,39 +475,60 @@ class AudioFallbacks(ReelFixture):
         _, path = self.spec()
         env = silent_path(self.root)
         say = self.script('reel_audio.py', 'tts', path, '-o', self.out / 'n.wav', '--engine', 'say', env=env)
-        self.assertEqual(say.returncode, 2)
+        self.assertEqual(say.returncode, 1)
         self.assertIn('say', say.stderr)
         kokoro = self.script('reel_audio.py', 'tts', path, '-o', self.out / 'n.wav', '--engine', 'kokoro',
                              '--kokoro-dir', self.root, env=env)
-        self.assertEqual(kokoro.returncode, 2)
+        self.assertEqual(kokoro.returncode, 1)
         self.assertIn('fetch_kokoro.py', kokoro.stderr)
+
+    def test_tts_outputs_must_be_new_and_distinct(self):
+        _, path = self.spec()
+        env = silent_path(self.root)
+        same = self.script('reel_audio.py', 'tts', path, '-o', self.out / 'n.wav', '--srt', self.out / 'n.wav', env=env)
+        self.assertEqual(same.returncode, 1)
+        self.assertIn('same file', same.stderr)
+        (self.out / 'n.srt').write_text('keep')
+        exists = self.script('reel_audio.py', 'tts', path, '-o', self.out / 'n.wav', '--srt', self.out / 'n.srt', env=env)
+        self.assertEqual(exists.returncode, 1)
+        self.assertEqual((self.out / 'n.srt').read_text(), 'keep')
+        inside = self.script('reel_audio.py', 'tts', path, '-o', self.repo / 'n.wav', '--repo', self.repo, env=env)
+        self.assertEqual(inside.returncode, 1)
+        self.assertIn('inside the target repo', inside.stderr)
 
     def test_mux_and_verify_without_ffmpeg_report_fallback(self):
         env = silent_path(self.root)
         mux = self.script('reel_audio.py', 'mux', self.out / 'v.mp4', '--audio', self.out / 'a.wav', '-o', self.out / 'o.mp4', env=env)
-        self.assertEqual(mux.returncode, 2)
+        self.assertEqual(mux.returncode, 1)
         self.assertIn('Fallback: deliver the silent MP4', mux.stderr)
         verify = self.script('reel_audio.py', 'verify', self.out / 'o.mp4', env=env)
-        self.assertEqual(verify.returncode, 2)
+        self.assertEqual(verify.returncode, 1)
         self.assertIn('remain unverified', verify.stderr)
 
-    def test_mux_command_is_list_form_with_soft_subtitles(self):
-        cmd = reel_audio.mux_command('in put.mp4', 'a.wav', 'out.mp4', 'subs; rm -rf x.srt')
+    def test_mux_command_is_list_form_with_local_inputs_only(self):
+        cmd = reel_audio.mux_command('in put.mp4', 'https://example.org/a.wav', 'out.mp4', 'subs; rm -rf x.srt')
         self.assertIsInstance(cmd, list)
-        self.assertIn('subs; rm -rf x.srt', cmd)
+        inputs = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '-i']
+        self.assertEqual(len(inputs), 3)
+        for value in inputs + [cmd[-1]]:
+            self.assertTrue(value.startswith('file:/'), value)
+        self.assertEqual(cmd.count('-protocol_whitelist'), 3)
         self.assertEqual(cmd[cmd.index('-c:s') + 1], 'mov_text')
-        self.assertIn('-n', cmd)
+
+    def test_say_command_delimiters_are_neutralised(self):
+        text = reel_audio.say_text('Read [[rate 400]] this ]]] literally [[[.')
+        self.assertNotIn('[[', text)
+        self.assertNotIn(']]', text)
+        self.assertIn('rate 400', text)
 
     def test_kokoro_probe_ignores_modules_in_the_current_folder(self):
         planted = self.root / 'planted'
         planted.mkdir()
         (planted / 'kokoro_onnx.py').write_text('')
-        (self.root / 'kokoro-v1.0.int8.onnx').write_text('x')
-        (self.root / 'voices-v1.0.bin').write_text('x')
         cwd = os.getcwd()
         os.chdir(planted)
         try:
-            self.assertFalse(reel_audio.kokoro_ready(sys.executable, self.root))
+            self.assertFalse(reel_audio.kokoro_importable(sys.executable))
         finally:
             os.chdir(cwd)
 
@@ -327,6 +537,44 @@ class AudioFallbacks(ReelFixture):
             source = (ROOT / 'scripts' / name).read_text()
             self.assertNotIn('shell=True', source, name)
             self.assertNotIn('os.system', source, name)
+
+
+class KokoroVerification(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+        self.model, self.voices = fetch_kokoro.VARIANTS['int8']
+        (self.dir / self.model).write_bytes(b'model bytes')
+        (self.dir / self.voices).write_bytes(b'voice bytes')
+
+    def pins(self, model=b'model bytes', voices=b'voice bytes'):
+        return unittest.mock.patch.dict(fetch_kokoro.FILES, {
+            self.model: (len(model), hashlib.sha256(model).hexdigest()),
+            self.voices: (len(voices), hashlib.sha256(voices).hexdigest())})
+
+    def test_tampered_model_is_rejected_before_loading(self):
+        with self.pins(model=b'other bytes'):
+            with self.assertRaisesRegex(render_reel.ReelError, 'failed verification'):
+                reel_audio.kokoro_files(self.dir, 'int8')
+
+    def test_pinned_files_verify_and_only_the_requested_variant_is_used(self):
+        with self.pins():
+            model, voices = reel_audio.kokoro_files(self.dir, 'int8')
+        self.assertEqual((model.name, voices.name), (self.model, self.voices))
+        self.assertTrue(model.is_absolute())
+        (self.dir / 'kokoro-v9.onnx').write_bytes(b'foreign')
+        self.assertIsNone(reel_audio.kokoro_files(self.dir / 'missing', 'int8'))
+        with self.assertRaises(render_reel.ReelError):  # fp32 is selected explicitly, voices alone fail its check
+            reel_audio.kokoro_files(self.dir, 'fp32')
+
+    def test_symlinked_model_is_refused(self):
+        real = self.dir / 'real.onnx'
+        (self.dir / self.model).rename(real)
+        (self.dir / self.model).symlink_to(real)
+        with self.pins():
+            with self.assertRaisesRegex(render_reel.ReelError, 'not a regular file'):
+                reel_audio.kokoro_files(self.dir, 'int8')
 
 
 class AudioAssembly(unittest.TestCase):
@@ -397,44 +645,87 @@ class FakeResponse(io.BytesIO):
 
 
 class KokoroDownload(unittest.TestCase):
+    payload = b'synthetic voices'
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.dest = Path(temp.name) / 'kokoro'
+        self.root = Path(temp.name)
+        self.dest = self.root / 'kokoro'
+        self.dest.mkdir()
         self.calls = []
 
-    def opener(self, payload):
+    def opener(self, payload, during=None):
         def open_url(url, timeout):
             self.calls.append(url)
+            if during:
+                during()
             return FakeResponse(payload)
         return open_url
 
+    def pinned(self):
+        return unittest.mock.patch.dict(fetch_kokoro.FILES, {
+            'voices-v1.0.bin': (len(self.payload), hashlib.sha256(self.payload).hexdigest())})
+
     def test_refuses_without_explicit_opt_in(self):
         err = io.StringIO()
+        dest = self.root / 'new'
         with unittest.mock.patch('sys.stderr', err):
-            code = fetch_kokoro.main(['--dest', str(self.dest)], opener=self.opener(b'x'))
+            code = fetch_kokoro.main(['--dest', str(dest)], opener=self.opener(b'x'))
         self.assertEqual(code, 2)
         self.assertEqual(self.calls, [])
-        self.assertFalse(self.dest.exists())
+        self.assertFalse(dest.exists())
         self.assertIn('--yes-download', err.getvalue())
         self.assertIn(fetch_kokoro.FILES['voices-v1.0.bin'][1], err.getvalue())
 
     def test_checksum_mismatch_removes_the_download(self):
-        self.dest.mkdir()
         with self.assertRaisesRegex(fetch_kokoro.FetchError, 'does not match pinned'):
             fetch_kokoro.fetch('voices-v1.0.bin', self.dest, self.opener(b'tampered'))
         self.assertEqual(list(self.dest.iterdir()), [])
 
-    def test_verified_download_and_existing_file_handling(self):
-        self.dest.mkdir()
-        payload = b'synthetic voices'
-        pinned = (len(payload), hashlib.sha256(payload).hexdigest())
-        with unittest.mock.patch.dict(fetch_kokoro.FILES, {'voices-v1.0.bin': pinned}):
-            self.assertEqual(fetch_kokoro.fetch('voices-v1.0.bin', self.dest, self.opener(payload)), 'downloaded')
-            self.assertEqual(fetch_kokoro.fetch('voices-v1.0.bin', self.dest, self.opener(payload)), 'kept')
+    def test_oversized_stream_is_aborted(self):
+        with self.pinned():
+            with self.assertRaisesRegex(fetch_kokoro.FetchError, 'more than the pinned'):
+                fetch_kokoro.fetch('voices-v1.0.bin', self.dest, self.opener(self.payload + b'extra' * 10))
+        self.assertEqual(list(self.dest.iterdir()), [])
+
+    def test_verified_download_then_reuse_and_tampered_file_refusal(self):
+        with self.pinned():
+            self.assertEqual(fetch_kokoro.fetch('voices-v1.0.bin', self.dest, self.opener(self.payload)), 'downloaded')
+            self.assertEqual(fetch_kokoro.fetch('voices-v1.0.bin', self.dest, self.opener(self.payload)), 'kept')
+            self.assertEqual(len(self.calls), 1)
+            (self.dest / 'voices-v1.0.bin').write_bytes(b'tampered voices!')
+            with self.assertRaisesRegex(fetch_kokoro.FetchError, 'SHA-256'):
+                fetch_kokoro.fetch('voices-v1.0.bin', self.dest, self.opener(self.payload))
         self.assertEqual(len(self.calls), 1)
-        with self.assertRaisesRegex(fetch_kokoro.FetchError, 'different checksum'):
-            fetch_kokoro.fetch('voices-v1.0.bin', self.dest, self.opener(payload))
+
+    def test_symlinked_target_and_planted_part_file_are_not_followed(self):
+        victim = self.root / 'victim.txt'
+        victim.write_text('do not touch')
+        (self.dest / 'voices-v1.0.bin.part').symlink_to(victim)  # the old predictable temp name
+        with self.pinned():
+            self.assertEqual(fetch_kokoro.fetch('voices-v1.0.bin', self.dest, self.opener(self.payload)), 'downloaded')
+        self.assertEqual(victim.read_text(), 'do not touch')
+        self.assertTrue((self.dest / 'voices-v1.0.bin.part').is_symlink())
+        other = self.root / 'other'
+        other.mkdir()
+        (other / 'voices-v1.0.bin').symlink_to(victim)
+        with self.pinned():
+            with self.assertRaisesRegex(fetch_kokoro.FetchError, 'not a regular file'):
+                fetch_kokoro.fetch('voices-v1.0.bin', other, self.opener(self.payload))
+        self.assertEqual(victim.read_text(), 'do not touch')
+
+    def test_a_file_published_meanwhile_is_verified_not_replaced(self):
+        target = self.dest / 'voices-v1.0.bin'
+        with self.pinned():
+            result = fetch_kokoro.fetch('voices-v1.0.bin', self.dest,
+                                        self.opener(self.payload, lambda: target.write_bytes(self.payload)))
+            self.assertEqual(result, 'kept')
+            target.unlink()
+            with self.assertRaisesRegex(fetch_kokoro.FetchError, 'pinned size'):
+                fetch_kokoro.fetch('voices-v1.0.bin', self.dest, self.opener(self.payload, lambda: target.write_bytes(b'x')))
+        self.assertEqual(target.read_bytes(), b'x')
+        self.assertEqual(sorted(p.name for p in self.dest.iterdir()), ['voices-v1.0.bin'])
 
     def test_pins_are_https_release_assets_with_sha256(self):
         self.assertTrue(fetch_kokoro.BASE.startswith('https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-'))
@@ -443,6 +734,85 @@ class KokoroDownload(unittest.TestCase):
             self.assertGreater(size, 1_000_000)
         for names in fetch_kokoro.VARIANTS.values():
             self.assertTrue(all(n in fetch_kokoro.FILES for n in names))
+
+
+@unittest.skipUnless(shutil.which('node'), 'needs Node.js')
+class ExporterWithoutOptionalTools(ReelFixture):
+    """The exporter's dependency checks, run with Node only (no Playwright, no FFmpeg)."""
+
+    def node(self, *args):
+        bin_dir = self.root / 'node-only'
+        bin_dir.mkdir(exist_ok=True)
+        if not (bin_dir / 'node').exists():
+            (bin_dir / 'node').symlink_to(shutil.which('node'))
+        env = dict(os.environ, PATH=str(bin_dir), NODE_PATH=str(self.root / 'no-modules'))
+        return subprocess.run([str(bin_dir / 'node'), str(ROOT / 'scripts' / 'export_trace_video.mjs'), *map(str, args)],
+                              capture_output=True, text=True, env=env, cwd=self.root)
+
+    def player(self):
+        self.captured()
+        _, path = self.spec()
+        out = self.out / 'reel.html'
+        self.assertEqual(self.script('render_reel.py', 'render', path, '-o', out).returncode, 0)
+        return out, out.read_text()
+
+    def test_missing_playwright_leaves_the_html_player_usable(self):
+        player, page = self.player()
+        result = self.node(player, '--stills-dir', self.out / 'story')
+        if 'Playwright is not installed' not in result.stderr:
+            self.skipTest('Playwright is resolvable from this checkout')
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.out / 'story').exists())
+        self.assertEqual(player.read_text(), page)
+
+    def test_missing_ffmpeg_is_reported_clearly(self):
+        player, _ = self.player()
+        result = self.node(player, '-o', self.out / 'reel.mp4')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('ffmpeg is not installed or not on PATH', result.stderr)
+        self.assertNotIn('ENOENT', result.stderr)
+        self.assertFalse((self.out / 'reel.mp4').exists())
+
+    def test_usage_errors_exit_2(self):
+        player, _ = self.player()
+        (self.out / 'story').mkdir()
+        self.assertEqual(self.node(player, '--stills-dir', self.out / 'story').returncode, 2)
+        self.assertEqual(self.node(player).returncode, 2)
+
+
+def playwright_available():
+    if not shutil.which('node'):
+        return False
+    probe = subprocess.run(['node', '-e', 'require("playwright")'], capture_output=True, cwd=ROOT / 'scripts')
+    return probe.returncode == 0
+
+
+@unittest.skipUnless(playwright_available(), 'needs Node.js with Playwright on NODE_PATH (set PLAYWRIGHT_CHANNEL=chrome to reuse Chrome)')
+class StoryboardInBrowser(ReelFixture):
+    def stills(self, spec_path, name):
+        out = self.out / f'{name}.html'
+        self.assertEqual(self.script('render_reel.py', 'render', spec_path, '-o', out, '--captions').returncode, 0)
+        channel = os.environ.get('PLAYWRIGHT_CHANNEL')
+        args = ['node', str(ROOT / 'scripts' / 'export_trace_video.mjs'), str(out), '--stills-dir', str(self.out / name)]
+        result = subprocess.run(args + (['--browser-channel', channel] if channel else []), capture_output=True, text=True)
+        return result, json.loads((self.out / name / 'qa.json').read_text())
+
+    def test_clean_reel_passes_and_filled_panels_are_flagged(self):
+        self.captured()
+        _, path = self.spec()
+        result, qa = self.stills(path, 'clean')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((qa['stills'], qa['findings']), (6, []))
+        spec, path = self.spec()
+        for st in spec['stages']:
+            st['code'] = [f'line_{i} = {i}' for i in range(5)]
+            st['before'] = st['before'] * 4
+            st['after'] = st['after'] * 4
+        path.write_text(json.dumps(spec))
+        result, qa = self.stills(path, 'filled')
+        self.assertEqual(result.returncode, 1)
+        problems = {f['problem'] for f in qa['findings']}
+        self.assertTrue(problems & {'clipped vertically', 'caption covers content'}, problems)
 
 
 class Packaging(unittest.TestCase):
@@ -474,12 +844,15 @@ class LocalVoiceover(ReelFixture):
         final = self.out / 'reel.mp4'
         mux = self.script('reel_audio.py', 'mux', video, '--audio', wav, '--srt', self.out / 'voice.srt', '-o', final)
         self.assertEqual(mux.returncode, 0, mux.stderr)
+        again = self.script('reel_audio.py', 'mux', video, '--audio', wav, '-o', final)
+        self.assertEqual(again.returncode, 1)
+        self.assertIn('exists', again.stderr)
         verify = self.script('reel_audio.py', 'verify', final, '--cues', cues, '--json', self.out / 'audio.json')
         self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
         report = json.loads((self.out / 'audio.json').read_text())
         self.assertEqual(report['streams'], ['video', 'audio', 'subtitle'])
         self.assertTrue(all(c['ok'] for c in report['cues']))
-
+        self.assertEqual(sorted(p.name for p in self.out.iterdir() if p.name.startswith('.')), [])
 
 
 if __name__ == '__main__':
