@@ -17,8 +17,14 @@
  *   height      required  scene height in CSS pixels
  *   seek(t)     required  show the state at t seconds
  *   width       optional  scene width in CSS pixels (default 992 viewport)
- *   storyboard  optional  array of times for stills (default [0])
+ *   storyboard  optional  array of beat times for stills; without it, the start,
+ *                         middle and settled end of each of frameCount equal slices
+ *   storyboardLabels optional  one label per storyboard time, copied to qa.json
  *   qa()        optional  returns [{stage, element, problem}] for the shown state
+ * Animation must be a pure function of t inside seek(t) (no clock or CSS
+ * transitions), so every exported frame and still is reproducible.
+ * The layout checks run at every storyboard beat, so a mid-animation
+ * overflow fails QA even when the start and settled states are clean.
  * The page must render into #scene and load nothing from the network; the
  * exporter blocks every request that is not file:, data: or about:.
  */
@@ -52,6 +58,15 @@ async function launch(chromium, channel, sandbox) {
     if (!sandbox) throw e;
     throw new Error(`Chromium did not start with its sandbox (${e.message.split('\n')[0]}). Fix the sandbox, or pass --no-sandbox to continue without it for a player you generated`);
   }
+}
+
+// Storyboard beats: the player's own list, or start, middle and settled end of
+// each of frameCount equal slices (one slice when frameCount is absent).
+function beats(trace) {
+  const declared = Array.isArray(trace.storyboard) ? trace.storyboard.filter(t => Number.isFinite(t)) : [];
+  if (declared.length) return declared;
+  const n = Number.isInteger(trace.frames) && trace.frames > 0 ? trace.frames : 1, d = trace.duration / n;
+  return Array.from({ length: n }, (_, k) => [k * d + Math.min(0.01, d / 10), (k + 0.5) * d, (k + 1) * d - Math.min(0.01, d / 10)]).flat();
 }
 
 let browser, scratch;
@@ -99,23 +114,27 @@ try {
   context.on('page', popup => { if (popup !== page) popup.close().catch(() => {}); });
   await page.goto(pathToFileURL(path.resolve(input)).href);
   const trace = await page.evaluate(() => window.explainTrace && ({ duration: window.explainTrace.duration,
-    width: window.explainTrace.width, height: window.explainTrace.height, storyboard: window.explainTrace.storyboard }));
+    width: window.explainTrace.width, height: window.explainTrace.height, storyboard: window.explainTrace.storyboard,
+    labels: window.explainTrace.storyboardLabels, frames: window.explainTrace.frameCount }));
   if (!trace || !Number.isFinite(trace.duration) || trace.duration <= 0)
     throw new Error('Input must be a standalone player produced by render_trace.py or render_reel.py');
   await page.setViewportSize({ width: Math.max(992, Math.ceil(trace.width || 0) + 64), height: Math.ceil(trace.height) + 220 });
   await page.evaluate(() => document.fonts.ready);
   if (stills) {
     // Storyboard gate: one still per beat, plus the player's deterministic layout checks.
-    const times = Array.isArray(trace.storyboard) && trace.storyboard.length ? trace.storyboard : [0];
-    const findings = [];
+    const times = beats(trace);
+    const labels = Array.isArray(trace.labels) && trace.labels.length === times.length ? trace.labels.map(String) : null;
+    const findings = [], stillList = [];
     for (const [i, t] of times.entries()) {
       await page.evaluate(t => window.explainTrace.seek(t), t);
       const file = `still-${String(i).padStart(3, '0')}.png`;
       await page.locator('#scene').screenshot({ path: path.join(stills, file) });
       const qa = await page.evaluate(() => typeof window.explainTrace.qa === 'function' ? window.explainTrace.qa() : []);
-      for (const item of qa) findings.push({ still: file, time: t, ...item });
+      const beat = labels ? { beat: labels[i] } : {};
+      stillList.push({ still: file, time: t, ...beat });
+      for (const item of qa) findings.push({ still: file, time: t, ...beat, ...item });
     }
-    await writeFile(path.join(stills, 'qa.json'), JSON.stringify({ stills: times.length, findings }, null, 2) + '\n', { flag: 'wx' });
+    await writeFile(path.join(stills, 'qa.json'), JSON.stringify({ stills: times.length, beats: stillList, findings }, null, 2) + '\n', { flag: 'wx' });
     console.log(`Saved ${times.length} stills to ${stills}; ${findings.length} layout finding(s). Inspect every still before the final render.`);
     for (const f of findings) console.error(`QA ${f.still} ${f.stage ?? ''} ${f.element}: ${f.problem}`);
     if (findings.length) process.exitCode = 1;

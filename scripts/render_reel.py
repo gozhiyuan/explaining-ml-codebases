@@ -325,6 +325,250 @@ def capture(repo, command, out, timeout, in_place=False, allow_non_git=False, fo
 
 # ------------------------------------------------------------------ check
 
+# ------------------------------------------------------------ visual beats
+# Optional per-stage motion. Every beat is timed in stage progress p (0-1), so
+# a frame at time t is a pure function of t. Unknown types and fields are errors.
+
+VISUAL_FIELDS = {
+    'code': {'type', 'reveal', 'focus', 'replace'},
+    'math': {'type', 'beats'},
+    'diagram': {'type', 'nodes', 'edges', 'tokens', 'focus'},
+}
+TIMED = {'at', 'span', 'until'}
+BEAT_FIELDS = {
+    'formula': {'text'},
+    'values': {'text'},
+    'bars': {'values', 'labels'},
+    'matrix': {'rows', 'row_labels', 'col_labels', 'highlight_row'},
+    'heatmap': {'rows', 'row_labels', 'col_labels', 'highlight_row'},
+    'sum': {'terms', 'result'},
+}
+NODE_STYLES = ('chip', 'text', 'value')
+DIAGRAM_W, DIAGRAM_H = 740, 200
+MATH_COLS = 68        # one canvas line at 18 px monospace
+MAX_BEATS = 8
+NUM_TOKEN = re.compile(r'(?<![\w.])-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?![\w.])')
+
+
+def _obj(x, where, allowed, required=()):
+    if not isinstance(x, dict):
+        raise ReelError(f'{where}: must be an object')
+    extra = sorted(set(x) - allowed)
+    if extra:
+        raise ReelError(f'{where}: unknown field(s) {", ".join(extra)}')
+    for key in required:
+        if key not in x:
+            raise ReelError(f'{where}: needs "{key}"')
+    return x
+
+
+def _num(x, where, name, lo, hi):
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or not lo <= x <= hi:
+        raise ReelError(f'{where}: "{name}" must be a number from {lo:g} to {hi:g}')
+    return float(x)
+
+
+def _int(x, where, name, n):
+    if isinstance(x, bool) or not isinstance(x, int) or not 0 <= x < n:
+        raise ReelError(f'{where}: "{name}" must be an index below {n}')
+    return x
+
+
+def _str(x, where, name, limit):
+    if not isinstance(x, str) or not x.strip() or '\n' in x or len(x) > limit:
+        raise ReelError(f'{where}: "{name}" must be a one-line string of at most {limit} chars')
+    return x
+
+
+def _list(x, where, name, lo, hi):
+    if not isinstance(x, list) or not lo <= len(x) <= hi:
+        raise ReelError(f'{where}: "{name}" must be a list of {lo}-{hi} items')
+    return x
+
+
+def _strs(x, where, name, limit, lo, hi):
+    return [_str(v, f'{where} {name}[{i}]', name, limit) for i, v in enumerate(_list(x, where, name, lo, hi))]
+
+
+def _timing(x, where, span=0.15):
+    at = _num(x.get('at', 0), where, 'at', 0, 0.95)
+    out = {'at': at, 'span': _num(x.get('span', span), where, 'span', 0.01, 1), 'until': None}
+    if x.get('until') is not None:
+        out['until'] = _num(x['until'], where, 'until', at + 0.01, 1)
+    return out
+
+
+def _grid(b, where, numeric):
+    rows = _list(b.get('rows'), where, 'rows', 1, 6)
+    cols = None
+    out = []
+    for r, row in enumerate(rows):
+        cells = _strs(row, f'{where} row {r}', 'cells', 8, 1, 6)
+        if cols is not None and len(cells) != cols:
+            raise ReelError(f'{where}: every row needs {cols} cells')
+        cols = len(cells)
+        if numeric and any(not _is_number(c) for c in cells):
+            raise ReelError(f'{where}: heatmap cells must be numbers')
+        out.append(cells)
+    labels = lambda key, n, limit: _strs(b[key], where, key, limit, n, n) if key in b else []
+    hl = b.get('highlight_row')
+    return {'rows': out, 'row_labels': labels('row_labels', len(out), 10), 'col_labels': labels('col_labels', cols, 8),
+            'highlight_row': None if hl is None else _int(hl, where, 'highlight_row', len(out))}
+
+
+def _is_number(text):
+    try:
+        return math.isfinite(float(text))
+    except ValueError:
+        return False
+
+
+def parse_beat(b, where):
+    kind = b.get('kind') if isinstance(b, dict) else None
+    if kind not in BEAT_FIELDS:
+        raise ReelError(f'{where}: "kind" must be one of {", ".join(BEAT_FIELDS)}')
+    _obj(b, where, {'kind', 'label'} | TIMED | BEAT_FIELDS[kind])
+    out = {'kind': kind, **_timing(b, where, 0.2 if kind == 'sum' else 0.15),
+           'label': _str(b['label'], where, 'label', 32) if 'label' in b else ''}
+    if kind in ('formula', 'values'):
+        out['text'] = _str(b.get('text'), where, 'text', MATH_COLS)
+    elif kind == 'bars':
+        out['values'] = _strs(b.get('values'), where, 'values', 8, 1, 8)
+        if any(not _is_number(v) or float(v) < 0 for v in out['values']):
+            raise ReelError(f'{where}: bar values must be non-negative numbers')
+        out['labels'] = _strs(b['labels'], where, 'labels', 8, len(out['values']), len(out['values'])) if 'labels' in b else []
+    elif kind in ('matrix', 'heatmap'):
+        out.update(_grid(b, where, kind == 'heatmap'))
+    else:
+        terms = _list(b.get('terms'), where, 'terms', 1, 4)
+        out['terms'] = [_strs(t, f'{where} term {i}', 'term', 16, 2, 2) for i, t in enumerate(terms)]
+        out['result'] = _str(b.get('result'), where, 'result', 24)
+        if len(sum_text(out)) > MATH_COLS:
+            raise ReelError(f'{where}: the weighted sum is {len(sum_text(out))} chars (max {MATH_COLS}); slice the vectors')
+    return out
+
+
+def sum_text(b):
+    return ' + '.join(f'{w}·{v}' for w, v in b['terms']) + ' = ' + b['result']
+
+
+def parse_visual(stage, where):
+    """Validate and normalize a stage's optional "visual" list."""
+    items = stage.get('visual', [])
+    if not isinstance(items, list):
+        raise ReelError(f'{where}: "visual" must be a list of primitives')
+    out = {'code': None, 'math': None, 'diagram': None}
+    code = stage.get('code', [])
+    for n, item in enumerate(items):
+        w = f'{where} visual[{n}]'
+        kind = item.get('type') if isinstance(item, dict) else None
+        if kind not in VISUAL_FIELDS:
+            raise ReelError(f'{w}: "type" must be one of {", ".join(VISUAL_FIELDS)}')
+        if out[kind] is not None:
+            raise ReelError(f'{w}: only one {kind} primitive per stage')
+        _obj(item, w, VISUAL_FIELDS[kind])
+        if kind == 'code':
+            reveal = item.get('reveal')
+            if reveal is not None:
+                if not isinstance(reveal, list) or len(reveal) != 2:
+                    raise ReelError(f'{w}: "reveal" must be [start, end]')
+                a, b = (_num(x, w, 'reveal', 0, 1) for x in reveal)
+                if b <= a:
+                    raise ReelError(f'{w}: reveal end must come after its start')
+                reveal = [a, b]
+            focus = [{'at': _num(_obj(f, w, {'at', 'line'}, ('at', 'line'))['at'], w, 'at', 0, 1),
+                      'line': _int(f['line'], w, 'line', len(code))} for f in _list(item.get('focus', []), w, 'focus', 0, 9)]
+            replace, lines = [], set()
+            for r in _list(item.get('replace', []), w, 'replace', 0, 9):
+                _obj(r, w, {'at', 'line', 'find', 'with'}, ('line', 'find', 'with'))
+                line = _int(r['line'], w, 'line', len(code))
+                find, new = _str(r['find'], w, 'find', CODE_COLS), _str(r['with'], w, 'with', 30)
+                if line in lines or find not in code[line]:
+                    raise ReelError(f'{w}: each replace needs its own line and text found on that line')
+                if len(code[line].replace(find, new, 1)) > CODE_COLS:
+                    raise ReelError(f'{w}: the replaced line would exceed {CODE_COLS} chars')
+                lines.add(line)
+                replace.append({'at': _num(r.get('at', 0.5), w, 'at', 0, 1), 'line': line, 'find': find, 'with': new})
+            out['code'] = {'reveal': reveal, 'focus': sorted(focus, key=lambda f: f['at']),
+                           'replace': replace}
+        elif kind == 'math':
+            beats = _list(item.get('beats'), w, 'beats', 1, MAX_BEATS)
+            out['math'] = {'beats': [parse_beat(b, f'{w} beat {i}') for i, b in enumerate(beats)]}
+        else:
+            nodes, ids = [], set()
+            for i, nd in enumerate(_list(item.get('nodes'), w, 'nodes', 1, 16)):
+                nw = f'{w} node {i}'
+                _obj(nd, nw, {'id', 'label', 'x', 'y', 'style'} | TIMED, ('id', 'label', 'x', 'y'))
+                nid = _str(nd['id'], nw, 'id', 24)
+                if nid in ids:
+                    raise ReelError(f'{nw}: duplicate id {nid}')
+                ids.add(nid)
+                style = nd.get('style', 'chip')
+                if style not in NODE_STYLES:
+                    raise ReelError(f'{nw}: "style" must be one of {", ".join(NODE_STYLES)}')
+                nodes.append({'id': nid, 'label': _str(nd['label'], nw, 'label', 18), 'style': style,
+                              'x': _num(nd['x'], nw, 'x', 0, DIAGRAM_W), 'y': _num(nd['y'], nw, 'y', 0, DIAGRAM_H),
+                              **_timing(nd, nw)})
+            def ref(v, ww, name):
+                if not isinstance(v, str) or v not in ids:
+                    raise ReelError(f'{ww}: "{name}" must name a node id')
+                return v
+            edges = []
+            for i, e in enumerate(_list(item.get('edges', []), w, 'edges', 0, 24)):
+                ew = f'{w} edge {i}'
+                _obj(e, ew, {'from', 'to'} | TIMED, ('from', 'to'))
+                edges.append({'from': ref(e['from'], ew, 'from'), 'to': ref(e['to'], ew, 'to'), **_timing(e, ew)})
+            tokens = []
+            for i, k in enumerate(_list(item.get('tokens', []), w, 'tokens', 0, 8)):
+                kw = f'{w} token {i}'
+                _obj(k, kw, {'text', 'from', 'to'} | TIMED, ('text', 'from', 'to'))
+                tokens.append({'text': _str(k['text'], kw, 'text', 18), 'from': ref(k['from'], kw, 'from'),
+                               'to': ref(k['to'], kw, 'to'), **_timing(k, kw, 0.2)})
+            focus = [{'at': _num(_obj(f, w, {'at', 'node'}, ('at', 'node'))['at'], w, 'at', 0, 1),
+                      'node': ref(f['node'], w, 'node')} for f in _list(item.get('focus', []), w, 'focus', 0, 16)]
+            out['diagram'] = {'nodes': nodes, 'edges': edges, 'tokens': tokens,
+                              'focus': sorted(focus, key=lambda f: f['at'])}
+    if out['math'] and out['diagram']:
+        raise ReelError(f'{where}: use math or diagram in one stage, not both (split the stage)')
+    return out
+
+
+def shown_strings(visual):
+    """(where, text, whole_line) for every string a visual puts on screen."""
+    out = []
+    if visual['code']:
+        out += [(f'code replace on line {r["line"]}', r['with'], False) for r in visual['code']['replace']]
+    for i, b in enumerate((visual['math'] or {}).get('beats', [])):
+        w = f'math beat {i} ({b["kind"]})'
+        out.append((w, b['label'], False))
+        if b['kind'] == 'values':
+            out.append((w, b['text'], True))
+        elif b['kind'] == 'formula':
+            out.append((w, b['text'], False))
+        elif b['kind'] == 'bars':
+            out += [(w, v, False) for v in b['values'] + b['labels']]
+        elif b['kind'] in ('matrix', 'heatmap'):
+            out += [(w, c, False) for row in b['rows'] for c in row] + [(w, x, False) for x in b['row_labels'] + b['col_labels']]
+        else:
+            out += [(w, x, False) for t in b['terms'] for x in t] + [(w, b['result'], False)]
+    d = visual['diagram']
+    if d:
+        out += [(f'diagram node {n["id"]}', n['label'], False) for n in d['nodes']]
+        out += [(f'diagram token {k["text"]}', k['text'], False) for k in d['tokens']]
+    return [x for x in out if x[1]]
+
+
+def output_at(visual):
+    """When the captured output panel arrives: after the last beat has started settling."""
+    ends = []
+    if visual['math']:
+        ends += [b['at'] + b['span'] for b in visual['math']['beats']]
+    if visual['diagram']:
+        d = visual['diagram']
+        ends += [x['at'] + x['span'] for x in d['nodes'] + d['edges'] + d['tokens']]
+    return min(0.85, max([0.3] + ends))
+
+
 def load(spec_path):
     spec = json.loads(Path(spec_path).read_text())
     if not isinstance(spec, dict) or not isinstance(spec.get('title'), str):
@@ -354,6 +598,7 @@ def load(spec_path):
         hl = s.get('highlight', [])
         if not isinstance(hl, list) or any(isinstance(n, bool) or not isinstance(n, int) or not 0 <= n < len(s.get('code', [])) for n in hl):
             raise ReelError(f'{where}: highlight must list code line indexes')
+        parse_visual(s, where)
     return spec
 
 
@@ -446,6 +691,16 @@ def check(spec, spec_path, repo=None):
             for line in s.get('before', []) + s['after']:
                 if norm(line) and norm(line) not in lines:
                     errors.append(f'{s["id"]}: shown value is not a complete line of captured output: {line.strip()!r}')
+            numbers = set(NUM_TOKEN.findall(text))
+            for where, shown, whole in shown_strings(parse_visual(s, s['id'])):
+                if whole:
+                    if norm(shown) not in lines:
+                        errors.append(f'{s["id"]}: {where} is not a complete line of captured output: {shown.strip()!r}')
+                    continue
+                for tok in NUM_TOKEN.findall(shown):
+                    if tok not in numbers:
+                        errors.append(f'{s["id"]}: {where} shows {tok}, which is not a number in this stage\'s captured '
+                                      'output; print the intermediate in the runner')
     total = sum(s['duration'] for s in stages)
     if not 15 <= total <= 60:
         warnings.append(f'total duration {total:g}s; a pipeline reel works best at 15-60 s (use chapters for more)')
@@ -499,7 +754,7 @@ def check(spec, spec_path, repo=None):
 def ligature_report(spec):
     found = {}
     for s in spec['stages']:
-        for line in s.get('code', []) + s.get('before', []) + s['after']:
+        for line in s.get('code', []) + s.get('before', []) + s['after'] + [x[1] for x in shown_strings(parse_visual(s, s['id']))]:
             for seq in LIGATURE_PRONE:
                 if seq in line:
                     found[seq] = found.get(seq, 0) + 1
@@ -511,6 +766,7 @@ def ligature_report(spec):
 def timeline(spec):
     t, out = 0.0, []
     for s in spec['stages']:
+        t = s.get('_start', t)  # set only by reel_audio.load_timing for absolute windows
         out.append((t, t + s['duration'], s))
         t += s['duration']
     return out
@@ -592,24 +848,43 @@ CSS = '''*{box-sizing:border-box}html,body{margin:0;background:#e9edf2}
 body{font:16px/1.4 "Helvetica Neue",Arial,sans-serif;color:#172b45;padding:16px}
 #scene{position:relative;width:__W__px;height:__H__px;background:#fbfaf6;overflow:hidden;margin:auto;
  display:grid;grid-template-columns:780px 1fr;grid-template-rows:56px minmax(0,1fr) auto 108px;gap:0 28px;padding:24px 24px 0}
-code,pre,.mono{font-family:"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace;
+code,pre,.mono,.ntext{font-family:"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace;
  font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;font-kerning:none}
 .title{grid-column:1/3;grid-row:1;font-size:22px;font-weight:700;white-space:nowrap;overflow:hidden;color:#3a4a5e}
 .title small{font-weight:400;color:#6b7a8c;font-size:15px;margin-left:12px}
 .left{grid-column:1;grid-row:2;display:flex;flex-direction:column;gap:12px;min-height:0;overflow:hidden}
-.panel{background:#fff;border:2px solid #23344a;border-radius:12px;padding:10px 14px;overflow:hidden}
+.panel{background:#fff;border:2px solid #23344a;border-radius:12px;padding:10px 14px;overflow:hidden;flex:none}
 .panel h3{margin:0 0 6px;font-size:14px;letter-spacing:.06em;text-transform:uppercase;color:#6b7a8c}
 pre{margin:0;font-size:19px;line-height:1.45;white-space:pre;overflow:hidden}
 pre span{display:block;padding:0 6px;border-radius:4px}
 .hl{background:#fff1b8;box-shadow:inset 4px 0 #d49b00}
 .chg{background:#dff5e7;box-shadow:inset 4px 0 #168052}
 .old{color:#7b8794}
-.pending .after{visibility:hidden}
+em.swap{font-style:normal}em.swap.on{background:#dff5e7;color:#0f6b43;border-radius:3px;box-shadow:0 0 0 2px #168052}
+.visual .left{gap:10px}.visual .panel{padding:8px 12px}.visual .panel h3{font-size:12px;margin-bottom:3px}
+.visual pre{font-size:16px;line-height:1.32}
+#canvasBox{display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
+#canvas{flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column;gap:6px}
+.beat{flex:none;white-space:nowrap;overflow:hidden}
+.blabel{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#6b7a8c}
+.formula{font-size:18px;font-weight:700;color:#23344a}.vals{font-size:18px}
+.bars{display:flex;gap:16px;align-items:flex-end;height:86px}
+.bar{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;width:64px;height:100%}
+.bfill{width:38px;background:#3b7dd8;border-radius:4px 4px 0 0}.bval{font-size:15px;line-height:1.3}.blab{font-size:14px;line-height:1.3;color:#6b7a8c}
+.grid{display:inline-grid;gap:2px 4px;font-size:17px}.cell{padding:1px 8px;border-radius:4px;text-align:right}
+.rlab{color:#6b7a8c;text-align:left}.hrow{box-shadow:inset 0 0 0 2px #d49b00}
+.sum{font-size:18px}.sum .w{color:#2d69bd;font-weight:700}.sum .result{color:#0f6b43;font-weight:700}
+svg.diagram{width:100%;height:100%;min-height:0;display:block}
+.node{fill:#fff;stroke:#23344a;stroke-width:2}.node.value{fill:#dff5e7;stroke:#168052}
+.node.focus{fill:#fff1b8;stroke:#d49b00;stroke-width:3}.ntext{font-size:17px;fill:#172b45}
+.edge{fill:none;stroke:#23344a;stroke-width:2;stroke-dasharray:1}.tok rect{fill:#2d69bd}.tok text{fill:#fff}
 .right{grid-column:2;grid-row:2;overflow:hidden;display:flex;flex-direction:column;gap:14px;min-width:0;padding-top:4px}
 .step{font-size:15px;color:#6b7a8c;letter-spacing:.06em;text-transform:uppercase}
 .name{font-size:38px;font-weight:800;line-height:1.1;white-space:nowrap;overflow:hidden}
 .path{font-size:17px;background:#eef2f7;border-radius:8px;padding:8px 10px;overflow-wrap:anywhere;hyphens:manual}
 .role{font-size:22px;line-height:1.35;color:#23344a}
+.callout{font-size:17px;line-height:1.35;background:#172b45;color:#fff;border-radius:10px;padding:10px 14px;
+ white-space:pre-wrap;overflow-wrap:anywhere;overflow:hidden}.callout .shape{font-size:15px;color:#c9d6e6;margin-top:4px}
 .caption{grid-column:1/3;grid-row:3;margin-top:10px;text-align:center;font-size:24px;line-height:1.3;color:#fff;
  background:rgba(23,43,69,.92);border-radius:8px;padding:6px 14px;display:none}
 .captions .caption{display:block}
@@ -618,58 +893,152 @@ pre span{display:block;padding:0 6px;border-radius:4px}
  color:#6b7a8c;white-space:nowrap;overflow:hidden;background:#fff}
 .strip li.done{border-color:#7aa892;color:#3d6b55;background:#f1f8f4}
 .strip li.active{border-color:#23344a;background:#23344a;color:#fff;font-weight:700}
-.badge{position:absolute;right:24px;top:24px;font-size:13px;color:#6b7a8c}
 .controls{display:flex;gap:8px;align-items:center;max-width:__W__px;margin:12px auto}
 .controls button{padding:8px 12px;border:1px solid #bac7d5;border-radius:6px;background:#f4f7fb;font:inherit;cursor:pointer}
 .controls input{flex:1}
 @media print{.controls{display:none}}'''
 
-JS = r'''(()=>{const D=JSON.parse(document.getElementById('reel-data').textContent);
-const $=id=>document.getElementById(id),scene=$('scene'),slider=$('t'),play=$('play');
-const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+# Pure timing: every visual value is a function of (stage, p). No clock, no CSS
+# transitions, so headless frame stepping reproduces any frame exactly. Tests run
+# this function under Node without a browser.
+TIMING_JS = r'''function reelTiming(D){
 const starts=[];let acc=0;for(const s of D.stages){starts.push(acc);acc+=s.duration}const duration=acc;
-const q=new URLSearchParams(location.search);if(q.get('captions')==='1'||D.captions)scene.classList.add('captions');
-let cur=-1,phase=-1,timer=null,t0=0,clock=0;
-function lines(a,cls){return a.map((l,i)=>`<span class="${cls(i)}">${esc(l)||' '}</span>`).join('')}
-function draw(i,after){const s=D.stages[i];
- $('code').innerHTML=lines(s.code,j=>s.highlight.includes(j)?'hl':'');
- $('before').innerHTML=lines(s.before,()=> 'old');$('beforeBox').style.display=s.before.length?'':'none';
- $('after').innerHTML=lines(s.after,j=>s.changed.includes(j)?'chg':'');
- scene.classList.toggle('pending',!after);
- $('step').textContent=`Stage ${i+1} of ${D.stages.length}`;$('name').textContent=s.name;
- $('path').textContent=s.symbol?`${s.source} :: ${s.symbol}`:s.source;$('role').textContent=s.role;
- $('caption').textContent=s.narration;
- [...$('strip').children].forEach((li,j)=>li.className=j<i?'done':j===i?'active':'')}
-function seek(t){t=Math.max(0,Math.min(duration-1e-6,t));clock=t;let i=D.stages.length-1;
+const clamp=x=>Math.max(0,Math.min(1,x)),ease=x=>x*x*(3-2*x),prog=(p,at,span)=>ease(clamp((p-at)/span));
+const vis=(p,b)=>b.until==null?prog(p,b.at,b.span):Math.min(prog(p,b.at,b.span),1-prog(p,b.until,0.06));
+function locate(t){t=Math.max(0,Math.min(duration-1e-6,t));let i=D.stages.length-1;
  for(let j=0;j<starts.length;j++){if(t<starts[j]+D.stages[j].duration){i=j;break}}
- const after=t>=starts[i]+D.stages[i].duration*D.reveal;if(i!==cur||after!==phase){cur=i;phase=after;draw(i,after)}
- slider.value=t;return i}
+ return {i,p:clamp((t-starts[i])/D.stages[i].duration)}}
+function state(t){const {i,p}=locate(t),s=D.stages[i],v=s.visual,o={stage:i,id:s.id,p};
+ o.output=prog(p,s.output_at,0.1);const c=v.code;
+ o.typed=c&&c.reveal?clamp((p-c.reveal[0])/(c.reveal[1]-c.reveal[0])):1;
+ o.focus=s.highlight;if(c)for(const f of c.focus)if(p>=f.at)o.focus=[f.line];
+ o.swapped=c?c.replace.filter(r=>p>=r.at).map(r=>r.line):[];
+ o.beats=v.math?v.math.beats.map(b=>vis(p,b)):[];
+ const d=v.diagram;o.nodes=d?d.nodes.map(n=>vis(p,n)):[];
+ o.edges=d?d.edges.map(e=>({draw:prog(p,e.at,e.span),fade:vis(p,{at:e.at,span:0.01,until:e.until})})):[];
+ o.tokens=d?d.tokens.map(k=>({vis:vis(p,{at:k.at,span:0.04,until:k.until}),along:prog(p,k.at,k.span)})):[];
+ o.focusNode=null;if(d)for(const f of d.focus)if(p>=f.at)o.focusNode=f.node;
+ o.formula=null;o.shape=null;
+ if(v.math)for(const b of v.math.beats){if(p<b.at+b.span/2)continue;
+  if(b.kind==='formula')o.formula=b.text;if(b.kind==='matrix'||b.kind==='heatmap')o.shape=b.rows.length+' × '+b.rows[0].length}
+ return o}
+function storyboard(){const out=[];D.stages.forEach((s,i)=>{const v=s.visual,mids=[],add=(at,span)=>mids.push(Math.min(0.95,at+span/2));
+ if(v.code){if(v.code.reveal)add(v.code.reveal[0],v.code.reveal[1]-v.code.reveal[0]);for(const r of v.code.replace)add(r.at,0.02)}
+ if(v.math)for(const b of v.math.beats)add(b.at,b.span);
+ if(v.diagram)for(const x of [...v.diagram.nodes,...v.diagram.edges,...v.diagram.tokens])add(x.at,x.span);
+ add(s.output_at,0.1);
+ const u=[...new Set(mids.map(x=>Math.round(x*100)/100))].sort((a,b)=>a-b);
+ const pick=u.length<=6?u:Array.from({length:6},(_,k)=>u[Math.round(k*(u.length-1)/5)]);
+ for(const p of [0.02,...pick,0.97])out.push({t:starts[i]+p*s.duration,label:s.id+' p='+p.toFixed(2)})});
+ return out}
+return {starts,duration,locate,state,storyboard}}'''
+
+JS = r'''(()=>{const D=JSON.parse(document.getElementById('reel-data').textContent);const T=reelTiming(D);
+const $=id=>document.getElementById(id),scene=$('scene'),slider=$('t'),play=$('play'),NS='http://www.w3.org/2000/svg';
+// Spec strings only ever become text nodes; attributes are numbers or fixed names.
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+const sv=(tag,attrs)=>{const e=document.createElementNS(NS,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);return e};
+const q=new URLSearchParams(location.search);if(q.get('captions')==='1'||D.captions)scene.classList.add('captions');
+let cur=-1,view=null,timer=null,t0=0,clock=0;
+function fill(box,lines,cls){box.replaceChildren(...lines.map((l,j)=>el('span',cls(j),l||' ')))}
+function codeLine(text,r){const span=el('span');if(!r){const a=document.createTextNode('');span.append(a);return {span,parts:[text],nodes:[a],r}}
+ const k=text.indexOf(r.find),a=document.createTextNode(''),m=el('em','swap'),b=document.createTextNode('');span.append(a,m,b);
+ return {span,parts:[text.slice(0,k),r.find,text.slice(k+r.find.length)],nodes:[a,m,b],r}}
+function beat(b,cv){const box=el('div','beat'),o={box,b};box.dataset.qa='beat-'+b.kind;cv.append(box);
+ if(b.label)box.append(el('div','blabel',b.label));
+ if(b.kind==='formula'||b.kind==='values')box.append(el('div','mono '+(b.kind==='formula'?'formula':'vals'),b.text));
+ else if(b.kind==='bars'){const row=el('div','bars');o.max=Math.max(1e-9,...b.values.map(Number));
+  o.bars=b.values.map((v,j)=>{const col=el('div','bar'),f=el('div','bfill');col.append(el('div','bval mono',v),f,el('div','blab mono',b.labels[j]||''));row.append(col);return {f,x:Number(v)}});box.append(row)}
+ else if(b.kind==='matrix'||b.kind==='heatmap'){const g=el('div','grid mono'),n=b.rows[0].length,lab=b.row_labels.length>0;
+  g.style.gridTemplateColumns=(lab?'auto ':'')+'repeat('+n+',auto)';
+  if(b.col_labels.length){if(lab)g.append(el('div','cell rlab',''));for(const c of b.col_labels)g.append(el('div','cell rlab',c))}
+  const nums=b.rows.flat().map(Number),lo=Math.min(...nums),hi=Math.max(...nums);
+  o.rows=b.rows.map((row,r)=>{const cells=[];if(lab)cells.push(el('div','cell rlab',b.row_labels[r]));
+   for(const c of row){const e=el('div','cell'+(r===b.highlight_row?' hrow':''),c);
+    if(b.kind==='heatmap'){const a=hi>lo?(Number(c)-lo)/(hi-lo):1;e.style.background='rgba(45,105,189,'+(0.12+0.68*a).toFixed(3)+')';if(a>0.6)e.style.color='#fff'}
+    cells.push(e)}g.append(...cells);return cells});box.append(g)}
+ else{const line=el('div','mono sum');o.items=[];b.terms.forEach(([w,v],j)=>{const t=el('span','term');
+   if(j)t.append(el('span','op',' + '));t.append(el('span','w',w),document.createTextNode('·'+v));line.append(t);o.items.push(t)});
+  const r=el('span','result',' = '+b.result);line.append(r);o.items.push(r);box.append(line)}
+ return o}
+function diagram(d,cv){const svg=sv('svg',{viewBox:'0 0 '+D.diagram[0]+' '+D.diagram[1],class:'diagram'});svg.dataset.qa='diagram';
+ const defs=sv('defs',{}),mk=sv('marker',{id:'reel-arrow',viewBox:'0 0 10 10',refX:'9',refY:'5',markerWidth:'7',markerHeight:'7',orient:'auto'});
+ mk.append(sv('path',{d:'M0 0L10 5L0 10z',fill:'#23344a'}));defs.append(mk);svg.append(defs);
+ const box={},edges=[],nodes=[],tokens=[];
+ for(const n of d.nodes){const w=n.style==='text'?n.label.length*10.4:n.label.length*10.4+26,h=34;box[n.id]={x:n.x,y:n.y,w,h}}
+ const exit=(a,b)=>{const dx=b.x-a.x,dy=b.y-a.y,k=Math.min(dx?(a.w/2+4)/Math.abs(dx):1e9,dy?(a.h/2+4)/Math.abs(dy):1e9);return [a.x+dx*k,a.y+dy*k]};
+ for(const e of d.edges){const A=box[e.from],B=box[e.to],[x1,y1]=exit(A,B),[x2,y2]=exit(B,A);
+  const p=sv('path',{d:'M'+x1.toFixed(1)+' '+y1.toFixed(1)+'L'+x2.toFixed(1)+' '+y2.toFixed(1),pathLength:'1',class:'edge'});svg.append(p);edges.push(p)}
+ for(const n of d.nodes){const g=sv('g',{}),b=box[n.id];let rect=null;
+  if(n.style!=='text'){rect=sv('rect',{x:(n.x-b.w/2).toFixed(1),y:(n.y-b.h/2).toFixed(1),width:b.w.toFixed(1),height:b.h,rx:'8',class:'node '+n.style});g.append(rect)}
+  const t=sv('text',{x:n.x,y:n.y+6,'text-anchor':'middle',class:'ntext'});t.textContent=n.label;g.append(t);svg.append(g);nodes.push({g,rect,n})}
+ for(const k of d.tokens){const g=sv('g',{class:'tok'}),w=k.text.length*10.4+18;
+  g.append(sv('rect',{x:(-w/2).toFixed(1),y:'-14',width:w.toFixed(1),height:'28',rx:'14'}));
+  const t=sv('text',{x:'0',y:'6','text-anchor':'middle',class:'ntext'});t.textContent=k.text;g.append(t);svg.append(g);
+  tokens.push({g,a:box[k.from],b:box[k.to]})}
+ cv.append(svg);return {svg,edges,nodes,tokens}}
+function draw(i){const s=D.stages[i],v=s.visual,canvas=!!(v.math||v.diagram);cur=i;view={};
+ scene.classList.toggle('visual',canvas);
+ view.lines=s.code.map((text,j)=>codeLine(text,v.code?v.code.replace.find(r=>r.line===j):null));
+ $('code').replaceChildren(...view.lines.map(l=>l.span));view.chars=s.code.reduce((n,x)=>n+x.length,0);
+ fill($('before'),s.before,()=>'old');$('beforeBox').style.display=s.before.length&&!canvas?'':'none';
+ fill($('after'),s.after,j=>s.changed.includes(j)?'chg':'');
+ $('step').textContent='Stage '+(i+1)+' of '+D.stages.length;$('name').textContent=s.name;
+ $('path').textContent=s.symbol?s.source+' :: '+s.symbol:s.source;$('role').textContent=s.role;$('caption').textContent=s.narration;
+ [...$('strip').children].forEach((li,j)=>li.className=j<i?'done':j===i?'active':'');
+ const cv=$('canvas');cv.replaceChildren();$('canvasBox').style.display=canvas?'':'none';
+ view.beats=v.math?v.math.beats.map(b=>beat(b,cv)):[];view.diagram=v.diagram?diagram(v.diagram,cv):null}
+function apply(o){let budget=Math.round(view.chars*o.typed);
+ view.lines.forEach((l,j)=>{l.span.className=o.focus.includes(j)?'hl':'';const parts=l.parts.slice(),on=l.r&&o.swapped.includes(j);
+  if(on)parts[1]=l.r.with;let shown='';parts.forEach((x,k)=>{const n=Math.max(0,Math.min(x.length,budget));budget-=l.parts[k].length;
+   const text=x.slice(0,on&&k===1&&n>0?x.length:n);l.nodes[k].textContent=text;shown+=text});
+  if(l.r)l.nodes[1].className='swap'+(on?' on':'');if(!shown)l.nodes[0].textContent=' '});
+ $('afterBox').style.opacity=o.output.toFixed(3);
+ view.beats.forEach((x,j)=>{const a=o.beats[j];x.box.style.display=a>0?'':'none';
+  x.box.style.opacity=x.bars||x.rows||x.items?Math.min(1,a*3).toFixed(3):a.toFixed(3);
+  if(x.bars)x.bars.forEach(b=>b.f.style.height=(b.x/x.max*44*a).toFixed(2)+'px');
+  if(x.rows)x.rows.forEach((cells,r)=>{const v=Math.max(0,Math.min(1,a*x.rows.length-r));for(const c of cells)c.style.opacity=v.toFixed(3)});
+  if(x.items)x.items.forEach((e,k)=>e.style.opacity=Math.max(0,Math.min(1,a*x.items.length-k)).toFixed(3))});
+ const d=view.diagram;if(d){d.nodes.forEach((x,j)=>{const a=o.nodes[j],n=x.n,k=(0.85+0.15*a).toFixed(3);
+   x.g.style.opacity=a.toFixed(3);x.g.setAttribute('transform','translate('+n.x+' '+n.y+') scale('+k+') translate('+(-n.x)+' '+(-n.y)+')');
+   if(x.rect)x.rect.setAttribute('class','node '+n.style+(o.focusNode===n.id?' focus':''))});
+  d.edges.forEach((p,j)=>{const e=o.edges[j];p.style.strokeDashoffset=(1-e.draw).toFixed(4);p.style.opacity=(e.draw>0?e.fade:0).toFixed(3);
+   if(e.draw>=0.98)p.setAttribute('marker-end','url(#reel-arrow)');else p.removeAttribute('marker-end')});
+  d.tokens.forEach((x,j)=>{const k=o.tokens[j],X=x.a.x+(x.b.x-x.a.x)*k.along,Y=x.a.y+(x.b.y-x.a.y)*k.along;
+   x.g.style.opacity=k.vis.toFixed(3);x.g.setAttribute('transform','translate('+X.toFixed(1)+' '+Y.toFixed(1)+')')})}
+ const call=$('callout');call.style.display=o.formula||o.shape?'':'none';$('formula').textContent=o.formula||'';
+ $('shape').textContent=o.shape?'shape '+o.shape:'';$('shape').style.display=o.shape?'':'none'}
+function seek(t){clock=Math.max(0,Math.min(T.duration,t));const o=T.state(t);if(o.stage!==cur)draw(o.stage);apply(o);slider.value=clock;return o.stage}
 function stop(){cancelAnimationFrame(timer);timer=null;play.textContent='Play'}
-function tick(now){seek((now-t0)/1000);if(clock>=duration-0.01){stop();return}timer=requestAnimationFrame(tick)}
-play.onclick=()=>{if(timer){stop();return}if(clock>=duration-0.01)clock=0;t0=performance.now()-clock*1000;play.textContent='Pause';timer=requestAnimationFrame(tick)};
-slider.max=duration;slider.oninput=()=>{stop();seek(Number(slider.value))};
-$('prev').onclick=()=>{stop();seek(starts[Math.max(0,cur-1)]+D.stages[Math.max(0,cur-1)].duration*D.reveal)};
-$('next').onclick=()=>{stop();seek(starts[Math.min(D.stages.length-1,cur+1)]+D.stages[Math.min(D.stages.length-1,cur+1)].duration*D.reveal)};
-function qa(){const out=[],box=e=>e.getBoundingClientRect();
- for(const e of scene.querySelectorAll('[data-qa]')){if(e.offsetParent===null)continue;
-  if(e.scrollWidth>e.clientWidth+1)out.push({stage:D.stages[cur].id,element:e.dataset.qa,problem:'clipped horizontally'});
-  if(e.scrollHeight>e.clientHeight+1)out.push({stage:D.stages[cur].id,element:e.dataset.qa,problem:'clipped vertically'})}
- for(const e of scene.querySelectorAll('pre')){const cs=getComputedStyle(e);
-  if(cs.fontVariantLigatures!=='none'||!/"liga" 0/.test(cs.fontFeatureSettings)||!/"calt" 0/.test(cs.fontFeatureSettings))
-   out.push({stage:D.stages[cur].id,element:e.id,problem:'font ligatures are not disabled'})}
+function tick(now){seek((now-t0)/1000);if(clock>=T.duration-0.01){stop();return}timer=requestAnimationFrame(tick)}
+play.onclick=()=>{if(timer){stop();return}if(clock>=T.duration-0.01)clock=0;t0=performance.now()-clock*1000;play.textContent='Pause';timer=requestAnimationFrame(tick)};
+slider.max=T.duration;slider.oninput=()=>{stop();seek(Number(slider.value))};
+const settled=i=>T.starts[i]+D.stages[i].duration*0.97;
+$('prev').onclick=()=>{stop();seek(settled(Math.max(0,cur-1)))};$('next').onclick=()=>{stop();seek(settled(Math.min(D.stages.length-1,cur+1)))};
+function qa(){const out=[],box=e=>e.getBoundingClientRect(),id=D.stages[cur].id,add=(element,problem)=>out.push({stage:id,element,problem});
+ for(const e of scene.querySelectorAll('[data-qa]')){if(e.offsetParent===null&&e.tagName!=='svg')continue;
+  if(e.scrollWidth>e.clientWidth+1)add(e.dataset.qa,'clipped horizontally');
+  if(e.scrollHeight>e.clientHeight+1)add(e.dataset.qa,'clipped vertically')}
+ for(const e of scene.querySelectorAll('pre,.mono,.ntext')){const cs=getComputedStyle(e);
+  if(cs.fontVariantLigatures!=='none'||!/"liga" 0/.test(cs.fontFeatureSettings)||!/"calt" 0/.test(cs.fontFeatureSettings)){
+   add(e.id||e.className.baseVal||e.className,'font ligatures are not disabled');break}}
  const zones=['.left','.right','.strip'].map(s=>box(scene.querySelector(s)));
  for(let a=0;a<zones.length;a++)for(let b=a+1;b<zones.length;b++){const A=zones[a],B=zones[b];
-  if(A.left<B.right-1&&B.left<A.right-1&&A.top<B.bottom-1&&B.top<A.bottom-1)out.push({stage:D.stages[cur].id,element:'zones',problem:'layout zones overlap'})}
+  if(A.left<B.right-1&&B.left<A.right-1&&A.top<B.bottom-1&&B.top<A.bottom-1)add('zones','layout zones overlap')}
  const cap=$('caption');if(cap.offsetParent!==null){const C=box(cap);
-  for(const e of scene.querySelectorAll('.left pre span,.left h3,.right>*')){const r=box(e);
-   if(r.width&&r.height&&r.left<C.right-1&&C.left<r.right-1&&r.top<C.bottom-1&&C.top<r.bottom-1){
-    out.push({stage:D.stages[cur].id,element:'caption',problem:'caption covers content'});break}}}
+  for(const e of scene.querySelectorAll('.left pre span,.left h3,.beat,.right>*')){const r=box(e);
+   if(r.width&&r.height&&r.left<C.right-1&&C.left<r.right-1&&r.top<C.bottom-1&&C.top<r.bottom-1){add('caption','caption covers content');break}}}
  const S=box(scene);for(const e of scene.querySelectorAll('[data-qa]')){const r=box(e);
-  if(e.offsetParent!==null&&(r.right>S.right+1||r.bottom>S.bottom+1))out.push({stage:D.stages[cur].id,element:e.dataset.qa,problem:'outside the frame'})}
+  if(e.offsetParent!==null&&(r.right>S.right+1||r.bottom>S.bottom+1))add(e.dataset.qa,'outside the frame')}
+ const cvb=box($('canvas'));for(const e of scene.querySelectorAll('#canvas .beat')){const r=box(e);
+  if(e.style.display!=='none'&&r.height&&r.bottom>cvb.bottom+1){add(e.dataset.qa,'beat runs past the canvas');break}}
+ if(view.diagram){const R=box(view.diagram.svg);for(const x of [...view.diagram.nodes.map(n=>n.g),...view.diagram.tokens.map(k=>k.g)]){const r=box(x);
+   if(r.width&&(r.left<R.left-1||r.right>R.right+1||r.top<R.top-1||r.bottom>R.bottom+1)){add('diagram','diagram node outside the canvas');break}}}
  return out}
-window.explainTrace={duration,width:D.width,height:D.height,frameCount:D.stages.length,seek,qa,
- storyboard:D.stages.flatMap((s,i)=>[starts[i]+0.01,starts[i]+s.duration*(D.reveal+1)/2])};
-seek(starts[0]+D.stages[0].duration*D.reveal);})();'''
+const board=T.storyboard();
+window.explainTrace={duration:T.duration,width:D.width,height:D.height,frameCount:D.stages.length,seek,qa,state:T.state,
+ storyboard:board.map(b=>b.t),storyboardLabels:board.map(b=>b.label)};
+seek(settled(0));})();'''
 
 
 def changed_lines(before, after):
@@ -677,13 +1046,20 @@ def changed_lines(before, after):
     return [i for i, line in enumerate(after) if line.strip() not in old]
 
 
-def render(spec, captions=False, reveal=0.35):
+def player_data(spec, captions=False):
+    """The JSON the player reads: normalized stages, visual beats and frame size."""
     stages = []
-    for s in spec['stages']:
+    for i, s in enumerate(spec['stages']):
+        visual = parse_visual(s, f'stage {i}')
         stages.append({k: s.get(k) for k in ('id', 'name', 'source', 'symbol', 'role', 'narration', 'duration')} |
                       {'code': s.get('code', []), 'highlight': s.get('highlight', []), 'before': s.get('before', []),
-                       'after': s['after'], 'changed': s.get('changed', changed_lines(s.get('before', []), s['after']))})
-    data = {'stages': stages, 'width': WIDTH, 'height': HEIGHT, 'reveal': reveal, 'captions': captions}
+                       'after': s['after'], 'changed': s.get('changed', changed_lines(s.get('before', []), s['after'])),
+                       'visual': visual, 'output_at': output_at(visual)})
+    return {'stages': stages, 'width': WIDTH, 'height': HEIGHT, 'diagram': [DIAGRAM_W, DIAGRAM_H], 'captions': captions}
+
+
+def render(spec, captions=False):
+    data = player_data(spec, captions)
     e = lambda x: html.escape(str(x), quote=True)
     sub = ' · '.join(x for x in (spec.get('repo_label', ''), 'measured from one real run') if x)
     strip = ''.join(f'<li data-qa="strip-{e(s["id"])}">{e(s.get("label", s["name"]))}</li>' for s in spec['stages'])
@@ -692,21 +1068,23 @@ def render(spec, captions=False, reveal=0.35):
 <div class="left" data-qa="left-zone">
  <div class="panel" data-qa="code-panel"><h3>Code</h3><pre id="code" data-qa="code"></pre></div>
  <div class="panel" id="beforeBox" data-qa="before-panel"><h3>Input</h3><pre id="before" data-qa="before"></pre></div>
- <div class="panel after" data-qa="after-panel"><h3>Output (captured)</h3><pre id="after" data-qa="after"></pre></div>
+ <div class="panel" id="canvasBox" data-qa="canvas-panel"><h3>Worked step (captured values)</h3><div id="canvas" data-qa="canvas"></div></div>
+ <div class="panel" id="afterBox" data-qa="after-panel"><h3>Output (captured)</h3><pre id="after" data-qa="after"></pre></div>
 </div>
 <div class="right" data-qa="right-zone"><div class="step" id="step"></div><div class="name" id="name" data-qa="name"></div>
- <div class="path mono" id="path" data-qa="path"></div><div class="role" id="role" data-qa="role"></div></div>
+ <div class="path mono" id="path" data-qa="path"></div><div class="role" id="role" data-qa="role"></div>
+ <div class="callout" id="callout" data-qa="callout"><div class="mono" id="formula"></div><div class="shape mono" id="shape"></div></div></div>
 <ol class="strip" id="strip">{strip}</ol>
 <div class="caption" id="caption" data-qa="caption"></div>
 </div>
 <div class="controls"><button id="prev">Previous</button><button id="play">Play</button><button id="next">Next</button>
 <label for="t">Time</label><input id="t" type="range" min="0" step="0.01" value="0"></div>'''
-    # Every "<" becomes \u003c so source text such as <!-- or <script cannot change how the block parses.
+    # Every "<" becomes < so source text such as <!-- or <script cannot change how the block parses.
     payload = json.dumps(data, ensure_ascii=False).replace('<', '\\u003c')
     css = CSS.replace('__W__', str(WIDTH)).replace('__H__', str(HEIGHT))
     return (f'<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{e(spec["title"])}</title><style>{css}</style></head><body>{body}'
-            f'<script id="reel-data" type="application/json">{payload}</script><script>{JS}</script></body></html>\n')
+            f'<script id="reel-data" type="application/json">{payload}</script><script>{TIMING_JS}\n{JS}</script></body></html>\n')
 
 
 # ------------------------------------------------------------------ main

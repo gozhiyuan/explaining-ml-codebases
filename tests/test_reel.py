@@ -656,6 +656,245 @@ def silent_path(root):
     return dict(os.environ, PATH=str(empty))
 
 
+VISUAL_STDOUT = '''== stage: attend ==
+[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+scores [1.0, 0.0, 1.0]
+weights [0.42, 0.16, 0.42]
+0.42*[1.0, 0.0] + 0.16*[0.0, 1.0] + 0.42*[1.0, 1.0] = [0.84, 0.58]
+[0.84, 0.58]
+== stage: pool ==
+[[0.84, 0.58], [0.58, 0.84], [0.79, 0.79]]
+(0.84 + 0.58 + 0.79) / 3 = 0.74
+[0.74, 0.74]
+'''
+
+
+class VisualReel(ReelFixture):
+    """Animated beats: schema, grounding of every shown number, and markup safety."""
+
+    def visual_spec(self, mutate=None):
+        self.write_capture(VISUAL_STDOUT)
+        attend = stage('attend', 'Attend', 'toypipe/pipeline.py', 'attend',
+                       ['def attend(rows):', '    scores = [dot(q, k) for k in rows]', '    w = softmax(scores)'],
+                       ['[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]'], ['[0.84, 0.58]'],
+                       'Row zero scores every row, and softmax turns the scores into weights.', duration=9)
+        attend['visual'] = [
+            {'type': 'code', 'reveal': [0, 0.1], 'focus': [{'at': 0.1, 'line': 1}, {'at': 0.4, 'line': 2}],
+             'replace': [{'at': 0.25, 'line': 1, 'find': '[dot(q, k) for k in rows]', 'with': '[1.0, 0.0, 1.0]'}]},
+            {'type': 'math', 'beats': [
+                {'kind': 'formula', 'text': 'score_j = q0 · k_j', 'at': 0.05, 'until': 0.3},
+                {'kind': 'values', 'label': 'scores', 'text': 'scores [1.0, 0.0, 1.0]', 'at': 0.15, 'until': 0.55},
+                {'kind': 'bars', 'label': 'softmax weights', 'values': ['0.42', '0.16', '0.42'],
+                 'labels': ['the', 'cat', 'sat'], 'at': 0.3},
+                {'kind': 'sum', 'terms': [['0.42', '[1.0, 0.0]'], ['0.16', '[0.0, 1.0]'], ['0.42', '[1.0, 1.0]']],
+                 'result': '[0.84, 0.58]', 'at': 0.6}]}]
+        pool = stage('pool', 'Pool', 'toypipe/pipeline.py', 'pool', ['def pool(rows):'],
+                     ['[[0.84, 0.58], [0.58, 0.84], [0.79, 0.79]]'], ['[0.74, 0.74]'],
+                     'Averaging each column gives one vector.', duration=8)
+        pool['visual'] = [{'type': 'diagram',
+                           'nodes': [{'id': 'a', 'label': '0.84', 'x': 100, 'y': 40, 'at': 0.05},
+                                     {'id': 'b', 'label': '0.58', 'x': 100, 'y': 100, 'at': 0.1},
+                                     {'id': 'c', 'label': '0.79', 'x': 100, 'y': 160, 'at': 0.15},
+                                     {'id': 'm', 'label': '0.74', 'x': 560, 'y': 100, 'style': 'value', 'at': 0.5}],
+                           'edges': [{'from': x, 'to': 'm', 'at': 0.2 + 0.05 * i} for i, x in enumerate('abc')],
+                           'tokens': [{'text': '0.74', 'from': 'a', 'to': 'm', 'at': 0.4}],
+                           'focus': [{'at': 0.6, 'node': 'm'}]}]
+        spec = {'title': 'Attention math', 'capture': 'capture.json', 'stages': [attend, pool]}
+        if mutate:
+            mutate(spec)
+        path = self.out / 'visual.json'
+        path.write_text(json.dumps(spec))
+        return spec, path
+
+    def errors_for(self, mutate):
+        _, path = self.visual_spec(mutate)
+        return '\n'.join(render_reel.check(render_reel.load(path), path)[0])
+
+    def test_grounded_intermediates_pass_and_invented_ones_fail(self):
+        self.assertEqual(self.errors_for(None), '')
+        beats = lambda s: s['stages'][0]['visual'][1]['beats']
+        invented = {
+            '0.43': lambda s: beats(s)[2]['values'].__setitem__(1, '0.43'),
+            'not a complete line': lambda s: beats(s)[1].__setitem__('text', 'scores [1.0, 0.0]'),
+            '0.85': lambda s: beats(s)[3].__setitem__('result', '[0.85, 0.58]'),
+            '0.99': lambda s: s['stages'][1]['visual'][0]['tokens'][0].__setitem__('text', '0.99'),
+            '2.0': lambda s: s['stages'][0]['visual'][0]['replace'][0].__setitem__('with', '[2.0, 0.0, 1.0]'),
+            '0.5': lambda s: beats(s).append({'kind': 'heatmap', 'rows': [['0.42', '0.5']], 'at': 0.7}),
+            '7': lambda s: beats(s).__setitem__(0, {'kind': 'formula', 'text': 'score_j = 7 * q0 · k_j'}),
+        }
+        for needle, mutate in invented.items():
+            with self.subTest(needle):
+                self.assertIn(needle, self.errors_for(mutate))
+        # a number printed by another stage does not ground this one
+        self.assertIn('0.74', self.errors_for(lambda s: beats(s)[2]['values'].__setitem__(0, '0.74')))
+
+    def test_unknown_primitives_fields_and_mixed_canvases_are_rejected(self):
+        cases = {
+            '"type" must be one of': lambda s: s['stages'][0]['visual'].append({'type': 'video', 'src': 'x.mp4'}),
+            'unknown field(s) html': lambda s: s['stages'][0]['visual'][1]['beats'][0].__setitem__('html', '<b>x</b>'),
+            'unknown field(s) href': lambda s: s['stages'][1]['visual'][0]['nodes'][0].__setitem__('href', 'javascript:x'),
+            '"style" must be one of': lambda s: s['stages'][1]['visual'][0]['nodes'][0].__setitem__('style', 'url(x)'),
+            'not both': lambda s: s['stages'][0]['visual'].append(s['stages'][1]['visual'][0]),
+            'must name a node id': lambda s: s['stages'][1]['visual'][0]['edges'].append({'from': 'a', 'to': 'zz'}),
+            '"at" must be a number': lambda s: s['stages'][0]['visual'][1]['beats'][0].__setitem__('at', 2),
+            'text found on that line': lambda s: s['stages'][0]['visual'][0]['replace'][0].__setitem__('find', 'nope'),
+        }
+        for needle, mutate in cases.items():
+            with self.subTest(needle):
+                _, path = self.visual_spec(mutate)
+                with self.assertRaises(render_reel.ReelError) as ctx:
+                    render_reel.load(path)
+                self.assertIn(needle, str(ctx.exception))
+
+    def test_spec_strings_in_svg_math_and_code_never_become_markup(self):
+        hostile = '<script>alert(1)</script>', '" onload="alert(2)', 'javascript:alert(3)'
+
+        def mutate(s):
+            beats = s['stages'][0]['visual'][1]['beats']
+            beats[0]['text'] = hostile[0]
+            beats[2]['labels'] = ['<img/>', 'onload=', 'cat']
+            s['stages'][0]['visual'][1]['beats'][1]['label'] = hostile[1]
+            nodes = s['stages'][1]['visual'][0]['nodes']
+            nodes[0]['label'] = hostile[2][:18]
+            nodes[1]['label'] = '<svg onload=x>'
+        spec, path = self.visual_spec(mutate)
+        page = render_reel.render(render_reel.load(path))
+        payload = re.search(r'<script id="reel-data" type="application/json">(.*?)</script>', page, re.S)
+        outside = page[:payload.start(1)] + page[payload.end(1):]
+        for needle in ('alert(', 'onload', 'javascript:', '<img', '<svg onload'):
+            self.assertNotIn(needle, outside)
+        self.assertNotIn('<', payload.group(1))
+        self.assertIn('\\u003cscript>alert(1)', payload.group(1))
+        self.assertNotIn('innerHTML', page)
+        self.assertNotIn('insertAdjacentHTML', page)
+
+    @unittest.skipUnless(shutil.which('node'), 'needs Node.js')
+    def test_seek_state_is_deterministic_and_monotone_within_each_stage(self):
+        spec, path = self.visual_spec()
+        data = render_reel.player_data(render_reel.load(path))
+        script = ('const D=JSON.parse(require("fs").readFileSync(0,"utf8"));' + render_reel.TIMING_JS +
+                  ';const T=reelTiming(D),ts=[];for(let i=0;i<=340;i++)ts.push(i*0.05);'
+                  'console.log(JSON.stringify({a:ts.map(T.state),b:ts.map(T.state),board:T.storyboard()}))')
+        done = subprocess.run(['node', '-e', script], input=json.dumps(data), capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = json.loads(done.stdout)
+        self.assertEqual(out['a'], out['b'])  # same t, same frame
+        beats = data['stages'][0]['visual']['math']['beats']
+        for stage_index in (0, 1):
+            states = [s for s in out['a'] if s['stage'] == stage_index]
+            self.assertGreater(len(states), 100)
+            for prev, nxt in zip(states, states[1:]):
+                self.assertLessEqual(prev['p'], nxt['p'])
+                self.assertLessEqual(prev['output'], nxt['output'] + 1e-12)
+                self.assertLessEqual(prev['typed'], nxt['typed'])
+                for j, b in enumerate(beats if stage_index == 0 else []):
+                    if b['until'] is None:
+                        self.assertLessEqual(prev['beats'][j], nxt['beats'][j] + 1e-12)
+                for e0, e1 in zip(prev['edges'], nxt['edges']):
+                    self.assertLessEqual(e0['draw'], e1['draw'] + 1e-12)
+                for k0, k1 in zip(prev['tokens'], nxt['tokens']):
+                    self.assertLessEqual(k0['along'], k1['along'] + 1e-12)
+            self.assertEqual(states[-1]['output'], 1)
+        settled = [s for s in out['a'] if s['stage'] == 0][-1]
+        self.assertEqual(settled['beats'][:2], [0, 0])  # retired with "until"
+        self.assertEqual(settled['swapped'], [1])
+        board = out['board']
+        for sid in ('attend', 'pool'):
+            ps = [float(b['label'].split('p=')[1]) for b in board if b['label'].startswith(sid)]
+            self.assertLess(ps[0], 0.05)
+            self.assertGreater(ps[-1], 0.95)
+            self.assertTrue(any(0.1 < p < 0.9 for p in ps), ps)  # at least one mid-transform beat
+
+
+class NarrationTiming(ReelFixture):
+    """Tier 3: narrate an existing MP4 (for example a Manim render) from a timing spec."""
+
+    def timing(self, **changes):
+        spec = {'schema': 'narration-timing/1', 'title': 'Scene', 'duration': 6, 'stages': [
+            {'id': 'intro', 'narration': 'Scores appear on a line.', 'start': 0.5, 'end': 2.5},
+            {'id': 'morph', 'narration': 'They become weights.', 'start': 3.0, 'end': 5.5}]}
+        spec.update(changes)
+        path = self.out / 'timing.json'
+        path.write_text(json.dumps(spec))
+        return spec, path
+
+    def test_timing_spec_gives_absolute_windows_and_subtitles_inside_them(self):
+        _, path = self.timing()
+        spec = reel_audio.load_timing(path)
+        self.assertEqual([(a, b) for a, b, _ in render_reel.timeline(spec)], [(0.5, 2.5), (3.0, 5.5)])
+        self.assertEqual(spec['duration'], 6)
+        cues = render_reel.parse_srt(render_reel.srt(spec))
+        self.assertGreaterEqual(cues[0][0], 0.5)
+        self.assertLessEqual(cues[0][1], 2.5)
+        self.assertGreaterEqual(cues[-1][0], 3.0)
+        # a reel spec still loads through the same entry point
+        self.captured()
+        _, reel = self.spec()
+        self.assertEqual(len(reel_audio.load_timing(reel)['stages']), 3)
+
+    def test_bad_timing_specs_are_rejected(self):
+        stages = lambda **kw: [dict({'id': 'a', 'narration': 'One.', 'start': 0, 'end': 2}, **kw)]
+        cases = {
+            'non-overlapping': [{'id': 'a', 'narration': 'One.', 'start': 0, 'end': 3},
+                                {'id': 'b', 'narration': 'Two.', 'start': 2, 'end': 4}],
+            'unknown field(s) voice': stages(voice='x'),
+            'too fast': stages(narration='one two three four five six seven eight nine ten eleven twelve.'),
+            'sentence-punctuated': stages(narration='no punctuation'),
+            'non-negative': stages(start=-1),
+        }
+        for needle, value in cases.items():
+            with self.subTest(needle):
+                _, path = self.timing(stages=value)
+                with self.assertRaises(render_reel.ReelError) as ctx:
+                    reel_audio.load_timing(path)
+                self.assertIn(needle, str(ctx.exception))
+        _, path = self.timing(duration=4)
+        with self.assertRaises(render_reel.ReelError):
+            reel_audio.load_timing(path)
+
+    def fake_synth(self, engine, jobs, args, files, workdir):
+        import math as m
+        for i, (_, out) in enumerate(jobs):
+            n = int(reel_audio.RATE * (0.9 + 0.2 * i))
+            pcm = b''.join(int(9000 * m.sin(2 * m.pi * 220 * k / reel_audio.RATE)).to_bytes(2, 'little', signed=True)
+                           for k in range(n))
+            with wave.open(str(out), 'wb') as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(reel_audio.RATE); w.writeframes(pcm)
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'needs FFmpeg to make a synthetic MP4')
+    def test_external_mp4_is_narrated_muxed_and_verified_without_a_player(self):
+        quiet = unittest.mock.patch('sys.stdout', new_callable=io.StringIO)
+        quiet.start()
+        self.addCleanup(quiet.stop)
+        _, path = self.timing()
+        video = self.out / 'scene.mp4'  # stands in for a Manim render
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=s=320x180:d=6:r=12',
+                        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(video)], check=True)
+        wav, cues, srt = self.out / 'voice.wav', self.out / 'voice.cues.json', self.out / 'voice.srt'
+        with unittest.mock.patch.object(reel_audio, 'pick_engine', return_value=('say', None)), \
+                unittest.mock.patch.object(reel_audio, 'synth', self.fake_synth):
+            code = reel_audio.main(['tts', str(path), '-o', str(wav), '--video', str(video), '--srt', str(srt)])
+        self.assertEqual(code, 0)
+        meta = json.loads(cues.read_text())
+        self.assertEqual(meta['video'], 'scene.mp4')
+        self.assertAlmostEqual(meta['duration'], 6, delta=0.05)
+        self.assertEqual([c['speech_start'] for c in meta['cues']], [0.65, 3.15])
+        with wave.open(str(wav)) as w:
+            self.assertAlmostEqual(w.getnframes() / w.getframerate(), 6, delta=0.05)
+        final = self.out / 'scene-narrated.mp4'
+        self.assertEqual(reel_audio.main(['mux', str(video), '--audio', str(wav), '--srt', str(srt), '-o', str(final)]), 0)
+        report = self.out / 'audio.json'
+        self.assertEqual(reel_audio.main(['verify', str(final), '--cues', str(cues), '--json', str(report)]), 0)
+        result = json.loads(report.read_text())
+        self.assertEqual(result['streams'], ['video', 'audio', 'subtitle'])
+        self.assertTrue(all(c['ok'] for c in result['cues']), result['cues'])
+        # a window that runs past the video is refused before any synthesis
+        _, late = self.timing(duration=None, stages=[{'id': 'x', 'narration': 'Too late.', 'start': 5, 'end': 8}])
+        with unittest.mock.patch.object(reel_audio, 'synth', side_effect=AssertionError('synthesized')):
+            self.assertEqual(reel_audio.main(['tts', str(late), '-o', str(self.out / 'late.wav'), '--video', str(video),
+                                              '--engine', 'none']), 1)
+
+
 class AudioFallbacks(ReelFixture):
     def test_auto_tts_without_engines_falls_back_to_silent_delivery(self):
         _, path = self.spec()
@@ -981,7 +1220,8 @@ const page = {
   async goto(url) { log({ goto: url }); },
   async evaluate(fn, arg) {
     const src = fn.toString();
-    if (src.includes('window.explainTrace &&')) return { duration: 0.25, width: 1280, height: 720, storyboard: [0] };
+    if (src.includes('window.explainTrace &&'))
+      return process.env.FAKE_TRACE ? JSON.parse(process.env.FAKE_TRACE) : { duration: 0.25, width: 1280, height: 720, storyboard: [0] };
     if (src.includes('qa()')) return [];
     return undefined;
   },
@@ -1067,6 +1307,16 @@ class ExporterWithFakeTools(ReelFixture):
         self.assertLess(names.index('routeWebSocket'), names.index('newPage'))
         self.assertTrue(next(c['launch'] for c in calls if 'launch' in c)['chromiumSandbox'])
 
+    def test_stills_sample_declared_beats_or_start_mid_and_settled_per_frame(self):
+        declared = json.dumps({'duration': 4, 'height': 720, 'storyboard': [0.1, 1.5, 3.9], 'labels': ['a p=0.02', 'a p=0.40', 'a p=0.97']})
+        self.assertEqual(self.export('--stills-dir', self.out / 'declared', FAKE_TRACE=declared).returncode, 0)
+        qa = json.loads((self.out / 'declared' / 'qa.json').read_text())
+        self.assertEqual([b['beat'] for b in qa['beats']], ['a p=0.02', 'a p=0.40', 'a p=0.97'])
+        fallback = json.dumps({'duration': 6, 'height': 720, 'frames': 2})
+        self.assertEqual(self.export('--stills-dir', self.out / 'fallback', FAKE_TRACE=fallback).returncode, 0)
+        qa = json.loads((self.out / 'fallback' / 'qa.json').read_text())
+        self.assertEqual([round(b['time'], 2) for b in qa['beats']], [0.01, 1.5, 2.99, 3.01, 4.5, 5.99])
+
     def test_old_playwright_without_websocket_routing_is_refused(self):
         result = self.export('--stills-dir', self.out / 'old', FAKE_OLD_PLAYWRIGHT='1')
         self.assertEqual(result.returncode, 1)
@@ -1111,7 +1361,7 @@ class StoryboardInBrowser(ReelFixture):
         _, path = self.spec()
         result, qa = self.stills(path, 'clean')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((qa['stills'], qa['findings']), (6, []))
+        self.assertEqual((qa['stills'], qa['findings']), (9, []))  # start, mid and settled per stage
         spec, path = self.spec()
         for st in spec['stages']:
             st['code'] = [f'line_{i} = {i}' for i in range(5)]
@@ -1122,6 +1372,42 @@ class StoryboardInBrowser(ReelFixture):
         self.assertEqual(result.returncode, 1)
         problems = {f['problem'] for f in qa['findings']}
         self.assertTrue(problems & {'clipped vertically', 'caption covers content'}, problems)
+
+    def visual(self, mutate=None):
+        return VisualReel.visual_spec(self, mutate)
+
+    def test_animated_math_and_diagram_reel_is_clean_at_every_beat(self):
+        _, path = self.visual()
+        result, qa = self.stills(path, 'visual')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(qa['findings'], [])
+        self.assertGreaterEqual(qa['stills'], 8)
+        self.assertTrue(any(0.1 < float(b['beat'].split('p=')[1]) < 0.9 for b in qa['beats']))
+
+    def test_mid_animation_overflow_fails_qa_while_start_and_settled_stills_pass(self):
+        def crowd(spec):  # six grids visible together only in the middle of the stage
+            spec['stages'][0]['visual'][1]['beats'] = [
+                {'kind': 'heatmap', 'rows': [['0.42', '0.16'], ['0.16', '0.42']], 'at': 0.3, 'until': 0.7} for _ in range(6)]
+        _, path = self.visual(crowd)
+        result, qa = self.stills(path, 'crowded')
+        self.assertEqual(result.returncode, 1)
+        flagged = {f['beat'] for f in qa['findings']}
+        self.assertTrue(flagged, qa)
+        for beat in flagged:
+            self.assertTrue(beat.startswith('attend') and 0.3 < float(beat.split('p=')[1]) < 0.7, beat)
+        self.assertNotIn('attend p=0.02', flagged)
+        self.assertNotIn('attend p=0.97', flagged)
+
+    def test_bespoke_scene_template_meets_the_player_contract(self):
+        channel = os.environ.get('PLAYWRIGHT_CHANNEL')
+        args = ['node', str(ROOT / 'scripts' / 'export_trace_video.mjs'), str(ROOT / 'assets' / 'explain-trace-scene.html'),
+                '--stills-dir', str(self.out / 'scene')]
+        result = subprocess.run(args + (['--browser-channel', channel] if channel else []), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        qa = json.loads((self.out / 'scene' / 'qa.json').read_text())
+        self.assertEqual((qa['stills'], qa['findings']), (7, []))
+        stills = [(self.out / 'scene' / f'still-{i:03d}.png').read_bytes() for i in (2, 3, 4)]
+        self.assertEqual(len(set(stills)), 3)  # the transition moves between beats
 
 
 class Packaging(unittest.TestCase):

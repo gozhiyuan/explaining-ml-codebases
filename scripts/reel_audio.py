@@ -4,7 +4,10 @@
 Stdlib only; every external tool is optional and has a fallback.
 
   tts     narrate each stage with a local engine and align it to stage starts
-          (kokoro: Kokoro ONNX in a separate Python env; say: macOS; none)
+          (kokoro: Kokoro ONNX in a separate Python env; say: macOS; none).
+          Takes a render_reel.py spec, or a narration-timing/1 spec with
+          absolute stage windows for an existing MP4 (for example a Manim
+          render) given with --video
   mux     add the narration (and optional soft .srt subtitles) to a silent MP4
   verify  ffprobe streams, volumedetect levels, silencedetect cue onsets
 
@@ -29,7 +32,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_kokoro  # noqa: E402
-from render_reel import ReelError, check_outputs, inside, load, repo_root, publish, srt, timeline, write_output  # noqa: E402
+from render_reel import (ReelError, WORDS_PER_SECOND, check_outputs, inside, load, repo_root, publish, srt,  # noqa: E402
+                         timeline, write_output)
 
 RATE = 24000
 LEAD = 0.15        # seconds of silence before each stage's narration
@@ -49,6 +53,63 @@ for text, out in json.loads(jobs):
     with wave.open(out, "wb") as w:
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(pcm)
 '''
+
+
+# ----------------------------------------------------------- timing spec
+
+TIMING_SCHEMA = 'narration-timing/1'
+TIMING_FIELDS = {'schema', 'title', 'duration', 'stages'}
+CUE_FIELDS = {'id', 'narration', 'start', 'end'}
+
+
+def _seconds(x, where, name):
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not x >= 0 or x == float('inf'):
+        raise ReelError(f'{where}: "{name}" must be a non-negative number of seconds')
+    return float(x)
+
+
+def load_timing(path):
+    """Load a reel spec, or a narration-timing/1 spec for narrating an existing video.
+
+    A timing spec lists stages with absolute [start, end) windows in seconds, in
+    order and without overlap; gaps stay silent. It needs no HTML player.
+    """
+    data = json.loads(Path(path).read_text())
+    if not isinstance(data, dict) or data.get('schema') != TIMING_SCHEMA:
+        return load(path)
+    extra = sorted(set(data) - TIMING_FIELDS)
+    if extra:
+        raise ReelError(f'timing spec: unknown field(s) {", ".join(extra)}')
+    stages = data.get('stages')
+    if not isinstance(stages, list) or not 1 <= len(stages) <= 40:
+        raise ReelError('timing spec: "stages" must list 1-40 narrated windows')
+    out, ids, prev = [], set(), 0.0
+    for i, st in enumerate(stages):
+        where = f'timing stage {i}'
+        if not isinstance(st, dict):
+            raise ReelError(f'{where}: must be an object')
+        extra = sorted(set(st) - CUE_FIELDS)
+        if extra:
+            raise ReelError(f'{where}: unknown field(s) {", ".join(extra)}')
+        sid, text = st.get('id'), st.get('narration')
+        if not isinstance(sid, str) or not sid.strip() or sid in ids:
+            raise ReelError(f'{where}: needs a unique "id" string')
+        if not isinstance(text, str) or not text.strip() or '\n' in text or not text.rstrip().endswith(('.', '?', '!')):
+            raise ReelError(f'{where}: "narration" must be one sentence-punctuated line')
+        start, end = _seconds(st.get('start'), where, 'start'), _seconds(st.get('end'), where, 'end')
+        if start < prev - 1e-9 or end <= start:
+            raise ReelError(f'{where}: windows must be in order, non-overlapping, with end after start')
+        words = len(text.split())
+        if words / (end - start) > WORDS_PER_SECOND:
+            raise ReelError(f'{sid}: {words} words in {end - start:g}s is too fast; widen the window or trim the narration')
+        ids.add(sid)
+        prev = end
+        out.append({'id': sid, 'narration': text, '_start': start, 'duration': end - start})
+    total = data.get('duration')
+    total = prev if total is None else _seconds(total, 'timing spec', 'duration')
+    if total < prev:
+        raise ReelError(f'timing spec: duration {total:g}s ends before the last window ({prev:g}s)')
+    return {'title': str(data.get('title', '')), 'stages': out, 'duration': total}
 
 
 # ---------------------------------------------------------------- engines
@@ -173,15 +234,22 @@ def temp_beside(out, suffix):
 
 
 def tts(args):
-    spec = load(args.spec)
-    check_outputs([args.out, args.cues, args.srt], [args.spec], args.force)
+    spec = load_timing(args.spec)
+    check_outputs([args.out, args.cues, args.srt], [args.spec, args.video], args.force)
+    windows = timeline(spec)
+    total = spec.get('duration', windows[-1][1])
+    if args.video:
+        if not shutil.which('ffprobe'):
+            raise ReelError('--video needs ffprobe to read the video length')
+        total = probe(args.video)[0]
+        if windows[-1][1] > total + 0.05:
+            raise ReelError(f'the last window ends at {windows[-1][1]:g}s but {args.video.name} lasts {total:.2f}s')
     engine, files = pick_engine(args)
     if engine == 'none':
         print('No offline TTS engine available. Fallback: deliver the silent MP4 (or HTML player) with the .srt '
               'subtitles or --captions burned in. Optional engines: Kokoro ONNX via fetch_kokoro.py, or macOS say.')
         return 0
     cues, segments = [], []
-    windows = timeline(spec)
     with tempfile.TemporaryDirectory(prefix='reel-tts-') as tmp:
         jobs = [(stage['narration'], Path(tmp).absolute() / f'{i:02d}.wav') for i, (_, _, stage) in enumerate(windows)]
         synth(engine, jobs, args, files, tmp)
@@ -192,17 +260,18 @@ def tts(args):
             speech = len(pcm) / 2 / rate
             if start + LEAD + speech > end:
                 need = LEAD + speech + 0.2
-                raise ReelError(f'{stage["id"]}: narration lasts {speech:.2f}s; set its duration to at least {need:.1f}s')
+                raise ReelError(f'{stage["id"]}: narration lasts {speech:.2f}s; its window needs at least {need:.1f}s')
             segments.append((start + LEAD, pcm))
             cues.append({'stage': stage['id'], 'stage_start': start, 'stage_end': end,
                          'speech_start': round(start + LEAD, 3), 'speech_end': round(start + LEAD + speech, 3)})
-        total = windows[-1][1]
         subtitles = srt(spec, [(c['speech_start'], c['speech_end']) for c in cues]) if args.srt else None
         wav_tmp = temp_beside(args.out, '.wav')
         assemble(segments, total, RATE, wav_tmp)
         publish(wav_tmp, args.out, args.force)
     voice = args.voice or ('af_heart' if engine == 'kokoro' else 'system default')
     meta = {'engine': engine, 'voice': voice, 'duration': total, 'cues': cues}
+    if args.video:
+        meta['video'] = args.video.name
     if engine == 'kokoro':
         meta['kokoro'] = {'release': fetch_kokoro.RELEASE, 'variant': args.kokoro_variant}
     write_output(args.cues, json.dumps(meta, indent=2) + '\n', args.force)
@@ -346,6 +415,7 @@ def main(argv=None):
     t.add_argument('-o', '--out', type=Path, required=True, help='new narration .wav')
     t.add_argument('--cues', type=Path, help='speech timing JSON (default: <out>.cues.json)')
     t.add_argument('--srt', type=Path, help='also write subtitles timed to the measured speech')
+    t.add_argument('--video', type=Path, help='existing MP4 to narrate (e.g. a Manim render); sets the track length')
     t.add_argument('--engine', choices=['auto', 'kokoro', 'say', 'none'], default='auto')
     t.add_argument('--voice', help='kokoro voice (default af_heart) or a `say -v` voice')
     t.add_argument('--kokoro-dir', type=Path, help='folder from fetch_kokoro.py')

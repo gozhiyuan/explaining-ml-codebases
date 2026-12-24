@@ -1,0 +1,84 @@
+<!doctype html>
+<!-- Tier 2 template: a bespoke, self-contained scene for export_trace_video.mjs.
+     Copy it outside the target repo, replace DATA with values printed by your
+     captured run, and redraw seek(). Rules: no network, no clock; every pixel
+     is a pure function of t inside seek(t). Spec strings go through
+     textContent only. The sample values come from a synthetic toy run. -->
+<html lang="en"><head><meta charset="utf-8"><title>Scores become softmax weights</title>
+<style>
+html,body{margin:0;background:#e9edf2;font:16px/1.4 "Helvetica Neue",Arial,sans-serif;color:#172b45}
+#scene{position:relative;width:1280px;height:720px;margin:16px auto;background:#fbfaf6;overflow:hidden}
+.mono,text{font-family:"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace;
+ font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}
+h1{position:absolute;left:40px;top:28px;margin:0;font-size:30px}
+#note{position:absolute;left:40px;top:76px;font-size:20px;color:#3a4a5e}
+#formula{position:absolute;right:40px;top:30px;font-size:22px;background:#172b45;color:#fff;border-radius:10px;padding:10px 16px}
+svg{position:absolute;left:40px;top:130px;width:1200px;height:470px}
+#caption{position:absolute;left:40px;right:40px;bottom:28px;font-size:24px;text-align:center;color:#fff;
+ background:rgba(23,43,69,.92);border-radius:8px;padding:8px 14px}
+</style></head><body>
+<div id="scene" data-qa="scene">
+ <h1 data-qa="title">Scores become softmax weights</h1>
+ <div id="note" data-qa="note"></div>
+ <div id="formula" class="mono" data-qa="formula">w_j = exp(s_j) / sum_k exp(s_k)</div>
+ <svg id="art" viewBox="0 0 1200 470" data-qa="art"></svg>
+ <div id="caption" data-qa="caption"></div>
+</div>
+<script id="scene-data" type="application/json">
+{"labels": ["the", "cat", "sat"], "scores": ["1.0", "0.0", "1.0"], "weights": ["0.42", "0.16", "0.42"],
+ "beats": [
+  {"until": 3, "note": "Raw scores sit on a number line.", "caption": "Each score is how well row zero matches a row."},
+  {"until": 7, "note": "Exponentiate and normalise: points become bars.", "caption": "Softmax turns scores into weights that sum to one."},
+  {"until": 10, "note": "The weights are ready for the weighted sum.", "caption": "Equal scores get equal weight; the low score shrinks."}]}
+</script>
+<script>
+(() => {
+  const D = JSON.parse(document.getElementById('scene-data').textContent);
+  const NS = 'http://www.w3.org/2000/svg', art = document.getElementById('art');
+  const duration = D.beats[D.beats.length - 1].until;
+  const clamp = x => Math.max(0, Math.min(1, x)), ease = x => x * x * (3 - 2 * x);
+  const mk = (tag, attrs, text) => { const e = document.createElementNS(NS, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; art.append(e); return e; };
+  mk('line', { x1: 80, y1: 400, x2: 1120, y2: 400, stroke: '#23344a', 'stroke-width': 2 });
+  const items = D.labels.map((label, j) => ({
+    score: Number(D.scores[j]), weight: Number(D.weights[j]),
+    bar: mk('rect', { fill: '#2d69bd', rx: 6 }),
+    value: mk('text', { 'text-anchor': 'middle', 'font-size': 22, fill: '#172b45' }),
+    label: mk('text', { 'text-anchor': 'middle', 'font-size': 20, fill: '#6b7a8c', y: 440 }, label),
+  }));
+  const lo = Math.min(...items.map(i => i.score)), hi = Math.max(...items.map(i => i.score));
+  function seek(t) {
+    t = Math.max(0, Math.min(duration, t));
+    const beat = D.beats.find(b => t < b.until) || D.beats[D.beats.length - 1];
+    document.getElementById('note').textContent = beat.note;
+    document.getElementById('caption').textContent = beat.caption;
+    const m = ease(clamp((t - 3) / 4));            // the bespoke transition: points morph into bars
+    items.forEach((it, j) => {
+      const sx = 180 + (hi > lo ? (it.score - lo) / (hi - lo) : 0.5) * 840 + j * 18, bx = 300 + j * 300;
+      const x = sx + (bx - sx) * m, h = 14 + (it.weight * 700 - 14) * m, w = 14 + 86 * m;
+      it.bar.setAttribute('x', (x - w / 2).toFixed(1)); it.bar.setAttribute('width', w.toFixed(1));
+      it.bar.setAttribute('y', (400 - h).toFixed(1)); it.bar.setAttribute('height', h.toFixed(1));
+      it.value.setAttribute('x', x.toFixed(1)); it.value.setAttribute('y', (388 - h).toFixed(1));
+      it.value.textContent = m < 0.5 ? 's = ' + D.scores[j] : 'w = ' + D.weights[j];
+      it.label.setAttribute('x', x.toFixed(1));
+    });
+    return t;
+  }
+  function qa() {
+    const out = [], S = document.getElementById('scene').getBoundingClientRect();
+    for (const e of document.querySelectorAll('[data-qa], #art text, #art rect')) {
+      const r = e.getBoundingClientRect(), name = e.dataset ? e.dataset.qa || e.tagName : e.tagName;
+      if (r.width && (r.left < S.left - 1 || r.right > S.right + 1 || r.top < S.top - 1 || r.bottom > S.bottom + 1))
+        out.push({ stage: 'scene', element: name, problem: 'outside the frame' });
+      if (e.scrollWidth > e.clientWidth + 1) out.push({ stage: 'scene', element: name, problem: 'clipped horizontally' });
+    }
+    if (getComputedStyle(document.getElementById('formula')).fontVariantLigatures !== 'none')
+      out.push({ stage: 'scene', element: 'formula', problem: 'font ligatures are not disabled' });
+    return out;
+  }
+  window.explainTrace = { duration, width: 1280, height: 720, seek, qa,
+    storyboard: [0.2, 2.8, 4.0, 5.0, 6.0, 7.4, 9.8],
+    storyboardLabels: ['scores', 'scores settled', 'morph 25%', 'morph 50%', 'morph 75%', 'weights', 'settled'] };
+  seek(0);
+})();
+</script></body></html>
