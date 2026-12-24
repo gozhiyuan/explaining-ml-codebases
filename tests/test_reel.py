@@ -205,6 +205,47 @@ class Capture(ReelFixture):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn('original checkout changed', result.stderr)
 
+    def test_subfolder_repo_still_guards_the_whole_checkout(self):
+        sub = self.repo / 'toypipe'
+        result = self.script('render_reel.py', 'capture', '--repo', sub, '--out', self.repo / 'cap.json',
+                             '--', sys.executable, '-c', 'print(1)')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('outside the target repo', result.stderr)
+        self.assertFalse((self.repo / 'cap.json').exists())
+        self.captured()
+        _, path = self.spec()
+        render = self.script('render_reel.py', 'render', path, '-o', self.repo / 'reel.html', '--repo', sub)
+        self.assertEqual(render.returncode, 1)
+        self.assertIn('inside the target repo', render.stderr)
+        self.assertEqual(porcelain(self.repo), '')
+
+    def test_tracked_files_under_a_parent_that_became_an_outside_link_are_left_out(self):
+        outside = self.root / 'elsewhere'
+        outside.mkdir()
+        (outside / 'pipeline.py').write_text('SECRET = 1\n')
+        shutil.rmtree(self.repo / 'toypipe')
+        (self.repo / 'toypipe').symlink_to(outside)
+        result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.out / 'capture.json',
+                             '--', sys.executable, '-c', 'import os; print(os.path.exists("toypipe/pipeline.py"))')
+        cap = json.loads((self.out / 'capture.json').read_text())
+        self.assertEqual(cap['stdout'].split(), ['False'])
+        self.assertIn('toypipe', ' '.join(cap['links_left_out']))
+        self.assertIn('left out', result.stderr)
+
+    def test_fingerprint_runs_no_hooks_and_handles_odd_filter_names(self):
+        marker = self.root / 'ran'
+        hook = self.repo / '.git' / 'hooks' / 'post-index-change'
+        hook.write_text(f'#!/bin/sh\ntouch {marker}\n')
+        hook.chmod(0o755)
+        with open(self.repo / '.git' / 'config', 'a') as f:
+            f.write(f'[filter "a=b"]\n\tclean = touch {marker}; cat\n')
+        (self.repo / '.gitattributes').write_text('*.py filter=a=b\n')
+        target = self.repo / 'toypipe' / 'pipeline.py'
+        target.write_text(PIPELINE + '# edit\n')
+        os.utime(self.repo / 'toypipe' / '__init__.py')  # touched, unchanged
+        render_reel.repo_state(self.repo)
+        self.assertFalse(marker.exists())
+
     def test_capture_refuses_output_inside_repo(self):
         result = self.script('render_reel.py', 'capture', '--repo', self.repo, '--out', self.repo / 'cap.json',
                              '--', sys.executable, '-c', 'print(1)')
@@ -268,11 +309,22 @@ class Check(ReelFixture):
         spec['stages'][0]['before'], spec['stages'][0]['after'] = ['12'], ['23']
         path.write_text(json.dumps(spec))
         self.write_capture('== stage: tokenize ==\n123\n== stage: embed ==\n[2, 5]\n[[2, 4], [5, 10]]\n'
-                           '== stage: pool ==\n[[2, 4], [5, 10]]\n[3.5,   7.0]\n')
+                           '== stage: pool ==\n[[2, 4], [5, 10]]\n    [3.5, 7.0]  \n')
         errors = self.errors(path)
         self.assertIn("'12'", errors)
         self.assertIn("'23'", errors)
-        self.assertNotIn('pool', errors)  # whitespace is normalized, whole lines still match
+        self.assertNotIn('pool', errors)  # indentation and margins are trimmed
+
+    def test_inner_whitespace_and_blank_outputs_are_not_grounded(self):
+        spec, path = self.spec()
+        spec['stages'][0]['before'] = ["'hi there'"]
+        spec['stages'][1]['after'] = [' ']
+        path.write_text(json.dumps(spec))
+        self.write_capture("== stage: tokenize ==\n'hi  there'\n[2, 5]\n== stage: embed ==\n[2, 5]\n[[2, 4], [5, 10]]\n"
+                           '== stage: pool ==\n[[2, 4], [5, 10]]\n[3.5, 7.0]\n')
+        errors = self.errors(path)
+        self.assertIn("tokenize: shown value is not a complete line of captured output: \"'hi there'\"", errors)
+        self.assertIn('embed: "after" needs at least one non-blank captured line', errors)
 
     def test_malformed_captures_are_rejected(self):
         _, path = self.spec()
@@ -433,6 +485,15 @@ class Render(ReelFixture):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stderr)
         self.assertEqual(self.script('render_reel.py', 'srt', path, '-o', subs).returncode, 1)
+        evidence = (self.out / 'capture.json').read_text()
+        for cmd in (['render', path, '-o', self.out / 'capture.json', '--force'],
+                    ['render', path, '-o', self.out / 'y.html', '--srt', self.out / 'capture.json', '--force'],
+                    ['srt', path, '-o', self.out / 'capture.json', '--force']):
+            with self.subTest(cmd=cmd[0]):
+                result = self.script('render_reel.py', *cmd)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('also an input', result.stderr)
+        self.assertEqual((self.out / 'capture.json').read_text(), evidence)
         self.assertEqual(json.loads(path.read_text())['title'], 'Toy pipeline: one sentence to one vector')
         # --force replaces the directory entry; another hard link keeps its content.
         outside = self.root / 'outside.html'
@@ -479,9 +540,9 @@ class Subtitles(ReelFixture):
 
     def test_subtitle_markup_is_neutralised(self):
         spec, _ = self.spec()
-        spec['stages'][0]['narration'] = 'Use <b>bold</b>, <font color="red">x</font> and {\\an8} here.'
+        spec['stages'][0]['narration'] = 'Use <b>bold</b>, <font color="red">x</font>, {\\an8} and a\\Nb or c\\nd here.'
         text = ''.join(c[2] for c in render_reel.parse_srt(render_reel.srt(spec)))
-        for raw in ('<', '>', '{', '}'):
+        for raw in ('<', '>', '{', '}', '\\'):
             self.assertNotIn(raw, text)
         self.assertIn('＜b＞bold', text)
 

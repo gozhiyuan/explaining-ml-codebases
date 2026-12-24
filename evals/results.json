@@ -2,7 +2,7 @@
   "date": "2026-10-09",
   "unit_tests": {
     "status": "pass",
-    "count": 82,
+    "count": 86,
     "command": "python -m unittest discover -s tests -v",
     "date": "2026-12-23"
   },
@@ -148,7 +148,7 @@
       "Added render_reel.py (real-run capture, grounding/layout checks, 3-zone player), reel_audio.py (offline TTS, mux, audio checks), fetch_kokoro.py (opt-in pinned download) and storyboard stills in export_trace_video.mjs."
     ],
     "checks": [
-      "82 unit tests: 81 passed offline and 1 browser storyboard test skipped without Playwright; with NODE_PATH pointing at Playwright and PLAYWRIGHT_CHANNEL=chrome it passed too",
+      "86 unit tests: 85 passed offline and 1 browser storyboard test skipped without Playwright; with NODE_PATH pointing at Playwright and PLAYWRIGHT_CHANNEL=chrome it passed too",
       "Guide example (two stages) run end to end on a synthetic repo: capture in a scratch copy, original unchanged (HEAD and status --ignored identical); check ok; 4 storyboard stills, 0 findings",
       "Filled-panel fixture with captions: storyboard QA reported 12 clipping findings and exited 1",
       "Kokoro int8 (model-files-v1.1) verified against pinned size and SHA-256 before loading; kokoro-onnx 0.6.1 on Python 3.12 narrated both stages in one process",

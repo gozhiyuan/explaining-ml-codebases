@@ -83,8 +83,11 @@ As a second line of defence it fingerprints the original checkout before and
 after the run: HEAD, refs, `git status` including ignored files, the tracked
 diff, the repo's git config, `info/` and hooks, and the size and timestamp of
 every untracked or ignored file. Git runs with optional locks off, so the check
-does not touch the index, and with fsmonitor, external diff tools and filter
-drivers disabled, so no repo-configured command runs. A changed
+does not touch the index, and with hooks, fsmonitor, external diff tools,
+filter drivers, submodule status and lazy fetches disabled, so no
+repo-configured command runs. Output guards use the checkout's root even when
+`--repo` names a subfolder, and the capture JSON counts as an input that no
+output may replace. A changed
 fingerprint or a git query that fails is an error. `--in-place` runs in the
 original checkout instead (detection only, for code that needs `.git`). A
 folder that is not a git checkout needs `--allow-non-git`. In that case the
@@ -120,8 +123,10 @@ write inside the repo or replace an existing file unless `--force` is given.
 ```
 
 - `id` matches the runner's `== stage: <id> ==` marker. Each `before`/`after`
-  line must equal a complete line of that stage's captured block (runs of
-  whitespace are normalized), so `12` does not match a captured `123`. Without
+  line must equal a complete line of that stage's captured block, ignoring only
+  indentation and trailing spaces, so `12` does not match a captured `123` and
+  `'hi there'` does not match `'hi  there'`. Every stage needs at least one
+  non-blank `after` line. Without
   markers, lines are matched against all output and `check` warns that values
   are not tied to their stage.
 - `capture` is a relative path that stays inside the spec's folder.
@@ -209,6 +214,9 @@ again, and save a fresh storyboard folder. Only then export:
 ```bash
 NODE_PATH=... node "$SKILL_DIR/scripts/export_trace_video.mjs" reel.html -o /tmp/reel-<topic>/silent.mp4
 ```
+
+The MP4 is encoded in a private folder beside the output and published only
+after FFmpeg succeeds, without replacing a file that appeared meanwhile.
 
 Without Playwright the exporter says so and exits 1; without FFmpeg the MP4
 export says so and exits 1. In both cases the HTML player is untouched: open it,
