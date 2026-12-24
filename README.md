@@ -42,7 +42,10 @@ gaps without repeatedly jumping between implementation and test files.
   when requested. Full explanations need their own storyboard and scene work.
 - **Optional narrated pipeline reels:** 15-60 s walkthroughs of one real input
   through the pipeline, with code, captured values, source paths and a progress
-  strip. Offline voiceover and subtitles are optional. A review mode explains a
+  strip, plus animated worked math (softmax bars, matrices, weighted sums) and
+  flow diagrams built only from captured intermediates. Bespoke scenes and
+  existing Manim renders share the same narration and checks. Offline voiceover
+  and subtitles are optional. A review mode explains a
   PR or design in a temp folder and leaves your repo unchanged.
 - **Optional blog articles:** a separate companion turns docs/evidence or source
   into narrative articles or a series, with Markdown and article HTML.

@@ -20,6 +20,23 @@ place in the pipeline. Narration and subtitles are optional.
 A reel complements a Manim scene. It does not replace a worked figure in the
 docs. Do not make one when the pipeline is a single function call.
 
+## Three tiers, one pipeline
+
+When motion or math is the point, do not ship a static slide deck. Pick the
+lowest tier that shows the idea moving:
+
+| Tier | Build | Use for |
+|---|---|---|
+| 1. Animated reel | `render_reel.py` spec with `visual` beats (section 2b) | Stage-by-stage pipelines with worked math, matrices, softmax bars, flow diagrams |
+| 2. Bespoke scene | Your own standalone HTML/SVG/Canvas page that implements `window.explainTrace`; start from `assets/explain-trace-scene.html` | A transition the declarative beats cannot express |
+| 3. Narrated Manim | An existing Manim MP4 plus a `narration-timing/1` spec (section 5) | Geometry and continuous math that Manim already renders |
+
+All three share the same rules: every shown value comes from a captured run,
+storyboard stills are inspected before the final render, audio is checked and
+reported honestly, and review mode never touches the target repo. Tiers 1 and
+2 export through `export_trace_video.mjs`; all three use `reel_audio.py` for
+voiceover, subtitles and verification.
+
 ## Workflow
 
 ```
@@ -147,21 +164,67 @@ write inside the repo or replace an existing file unless `--force` is given.
 python "$SKILL_DIR/scripts/render_reel.py" check /tmp/reel-<topic>/reel.json --repo <repo>
 ```
 
-`check` fails on values missing from the capture, a malformed, failed or mutating capture,
+`check` fails on values missing from the capture (including any number shown by
+a visual beat), a malformed, failed or mutating capture,
 lines that would be clipped, labels too long for the strip, missing sentence
 punctuation, narration too fast for its stage, and missing source files or
 symbols. It lists the ligature-prone sequences (`->`, `!=`, `?:`, `::`,
 `=>`) that the player must render literally.
+
+## 2b. Animated beats and worked math
+
+A stage may add a `visual` list with at most one `code` primitive and one
+`math` or `diagram` primitive. Every beat is timed in stage progress `p`
+(0 at the stage start, 1 at its end): `at` starts it, `span` is how long it
+takes to build (default 0.15) and `until` optionally retires it. Motion is a
+pure function of time inside `seek(t)`, so every exported frame is exact.
+
+```json
+"visual": [
+  {"type": "code", "reveal": [0, 0.1], "focus": [{"at": 0.35, "line": 4}],
+   "replace": [{"at": 0.22, "line": 3, "find": "[dot(q, k) for k in rows]", "with": "[1.0, 0.0, 1.0]"}]},
+  {"type": "math", "beats": [
+    {"kind": "formula", "text": "score_j = q0 · k_j", "at": 0.05, "until": 0.35},
+    {"kind": "values", "label": "scores for q0", "text": "scores [1.0, 0.0, 1.0]", "at": 0.15, "until": 0.58},
+    {"kind": "bars", "label": "softmax weights", "values": ["0.42", "0.16", "0.42"], "labels": ["the", "cat", "sat"], "at": 0.4},
+    {"kind": "sum", "terms": [["0.42", "[1.0, 0.0]"], ["0.16", "[0.0, 1.0]"], ["0.42", "[1.0, 1.0]"]],
+     "result": "[0.84, 0.58]", "at": 0.6, "span": 0.2}]}
+]
+```
+
+- `code`: typing reveal, a moving line highlight (`focus`) and in-place token
+  replacement (`replace`), with ligatures still disabled.
+- `math` beat kinds: `formula`, `values` (a whole captured line), `bars`,
+  `matrix`, `heatmap` and `sum` (a weighted sum built term by term). The
+  latest formula, and the shape of the latest matrix, show in the right-zone
+  callout.
+- `diagram`: SVG `nodes` (x 0-740, y 0-200; `chip`, `text` or `value`),
+  `edges` that draw themselves, `tokens` that travel between nodes, and a
+  moving node `focus`.
+
+**Grounding.** Print every intermediate inside the stage's block of the runner
+output, for example `print("scores", [round(s, 2) for s in scores])`. `check`
+rejects a `values` beat that is not a complete captured line, and any number
+in a formula, label, bar, cell, sum, node, token or code replacement that is
+not a number printed in that stage's block. A number printed by another stage
+does not count. Shapes count too: print `x.shape` before showing it.
+
+Unknown primitive types or fields are errors. Spec strings are only ever
+written as text, never as markup or attributes, so `<script>`, `onload=` or
+`javascript:` in a label is shown literally. The canvas holds about 180 px of
+beats: retire earlier beats with `until`, and let the storyboard QA find
+anything that still overflows.
 
 ## 3. Three-zone layout
 
 `render` writes one standalone 1280x720 HTML player with no external files:
 
 - **Left:** the code excerpt with the working line highlighted, then the stage
-  input, then the captured output. The output appears after the first third of
-  the stage, with changed lines highlighted (a focused diff).
-- **Right:** stage number, stage name, the exact `source :: symbol`, and the
-  one-line role.
+  input (or, for a stage with visual beats, the worked-step canvas), then the
+  captured output. The output fades in after the beats, with changed lines
+  highlighted (a focused diff).
+- **Right:** stage number, stage name, the exact `source :: symbol`, the
+  one-line role and the active formula or shape callout.
 - **Bottom:** the ordered pipeline strip. Done stages are green, the active
   stage is dark, later stages are outlined.
 
@@ -201,10 +264,14 @@ NODE_PATH=/path/to/visual-tools/node_modules node "$SKILL_DIR/scripts/export_tra
   /tmp/reel-<topic>/reel.html --stills-dir /tmp/reel-<topic>/storyboard --browser-channel chrome
 ```
 
-This saves two stills per stage (input state and output state) and
-`qa.json` into a new folder. The player's own checks fail the command when
-text is clipped, an element leaves the frame, zones overlap, the caption
-covers content, or code text has ligatures enabled. The browser runs with the
+This saves stills at the player's storyboard beats into a new folder: for each
+stage the start, up to six mid-transform beats and the settled end, labelled
+`<stage> p=<progress>` in `qa.json`. A player without a storyboard gets the
+start, middle and end of each frame. The player's own checks run at every
+beat and fail the command when text is clipped, a beat runs past the canvas,
+a diagram node leaves its canvas, an element leaves the frame, zones overlap,
+the caption covers content, or code text has ligatures enabled. A
+mid-animation overflow therefore fails even when the settled frame is clean. The browser runs with the
 Chromium sandbox; if it cannot start that way the export fails unless you pass
 `--no-sandbox`. The page is offline, service workers and WebSockets are
 blocked, requests that are not local files are refused and popups are closed.
@@ -271,6 +338,27 @@ python "$SKILL_DIR/scripts/reel_audio.py" tts reel.json -o /tmp/reel-<topic>/nar
 python "$SKILL_DIR/scripts/reel_audio.py" mux silent.mp4 --audio narration.wav \
   --srt voice.srt -o /tmp/reel-<topic>/reel.mp4
 ```
+
+**Narrating an existing MP4 (tier 3).** For a Manim render or a bespoke scene,
+skip the reel spec and write a timing spec with absolute windows in seconds:
+
+```json
+{"schema": "narration-timing/1", "title": "Softmax scene",
+ "stages": [{"id": "scores", "narration": "Each score measures a match.", "start": 0.5, "end": 3.5},
+            {"id": "weights", "narration": "Softmax turns scores into weights.", "start": 4.0, "end": 7.5}]}
+```
+
+```bash
+python "$SKILL_DIR/scripts/reel_audio.py" tts timing.json --video scene.mp4 -o voice.wav --srt voice.srt \
+  --engine auto --kokoro-dir /path/to/visual-tools/kokoro --python /path/to/visual-tools/kokoro-env/bin/python
+python "$SKILL_DIR/scripts/reel_audio.py" mux scene.mp4 --audio voice.wav --srt voice.srt -o scene-narrated.mp4
+python "$SKILL_DIR/scripts/reel_audio.py" verify scene-narrated.mp4 --cues voice.cues.json
+```
+
+Windows must be in order without overlap; gaps stay silent. `--video` sets the
+track length from the MP4 and refuses a window that ends after it. Manim is
+not a dependency of these helpers; render the scene with your own Manim setup
+(see [visual-guide.md](visual-guide.md)).
 
 `tts` starts each stage's narration 0.15 s after the stage begins and fails
 when speech would run into the next stage; it prints the duration needed.
