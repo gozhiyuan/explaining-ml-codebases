@@ -436,7 +436,8 @@ Read [video-explainer-guide.md](video-explainer-guide.md) and follow it. The
 essentials:
 
 - Every value on screen comes from one real run of the repo's code on a tiny
-  input (`render_reel.py capture`), never from invented pseudo-output.
+  input (`render_reel.py capture`, which runs in a scratch copy as above),
+  never from invented pseudo-output.
 - Render storyboard stills and inspect them before the final render.
 - Narration is optional and local (Kokoro ONNX or the platform voice); a
   silent video with subtitles is a complete fallback. Model downloads need

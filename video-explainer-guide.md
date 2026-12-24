@@ -70,10 +70,23 @@ python "$SKILL_DIR/scripts/render_reel.py" capture --repo <repo> \
   --out /tmp/reel-<topic>/capture.json -- python /tmp/reel-<topic>/run_stages.py
 ```
 
-`capture` runs the command with the repo as its working directory, sets
-`PYTHONDONTWRITEBYTECODE=1`, and records the command, commit, exit code and
-stdout. It compares `git status` and the working-tree diff before and after,
-and fails when the run changed the repo. It refuses to write inside the repo.
+`capture` follows the scratch-copy rule in SKILL.md ("Run the real thing when
+it is small"). It copies the working tree (tracked files with their local
+edits, plus untracked files that are not ignored; no `.git`) into a temporary
+folder and runs the command there, with `PYTHONDONTWRITEBYTECODE=1`. Ignored
+inputs such as local data or weights are not copied: have the runner read them
+by absolute path. The capture records the command, commit, exit code and
+stdout.
+
+As a second line of defence it fingerprints the original checkout before and
+after the run: HEAD, refs, `git status` including ignored files, the tracked
+diff, and the size and timestamp of every untracked or ignored file. Git runs
+with optional locks off, so the check does not touch the index. A changed
+fingerprint or a git query that fails is an error. `--in-place` runs in the
+original checkout instead (detection only, for code that needs `.git`). A
+folder that is not a git checkout needs `--allow-non-git`. In that case the
+capture records that "nothing changed" was not verified. `capture` refuses to
+write inside the repo or replace an existing file unless `--force` is given.
 
 ## 2. Write the reel spec
 
@@ -86,31 +99,45 @@ and fails when the run changed the repo. It refuses to write inside the repo.
     {"id": "tokenize", "name": "Tokenize", "label": "Tokenize",
      "source": "toypipe/pipeline.py", "symbol": "tokenize",
      "role": "Turns text into integer IDs, one per word.",
-     "code": ["def tokenize(text):", "    return [len(w) for w in text.split()]"],
+     "code": ["def tokenize(text):", "    return [len(word) for word in text.split()]"],
      "highlight": [1],
      "before": ["'hi there'"], "after": ["[2, 5]"],
      "narration": "First, each word becomes its length, so the sentence becomes two IDs.",
-     "duration": 6}
+     "duration": 7},
+    {"id": "embed", "name": "Embed", "label": "Embed",
+     "source": "toypipe/pipeline.py", "symbol": "embed",
+     "role": "Expands each ID into a two-number row.",
+     "code": ["def embed(ids):", "    return [[i, i * 2] for i in ids]"],
+     "highlight": [1],
+     "before": ["[2, 5]"], "after": ["[[2, 4], [5, 10]]"],
+     "narration": "Next, each ID becomes a row holding the ID and twice the ID.",
+     "duration": 8}
   ]
 }
 ```
 
-- `id` matches the runner's `== stage: <id> ==` marker. `before`/`after`
-  lines must appear verbatim in that stage's captured block. Without markers
-  they must appear somewhere in stdout.
+- `id` matches the runner's `== stage: <id> ==` marker. Each `before`/`after`
+  line must equal a complete line of that stage's captured block (runs of
+  whitespace are normalized), so `12` does not match a captured `123`. Without
+  markers, lines are matched against all output and `check` warns that values
+  are not tied to their stage.
+- `capture` is a relative path that stays inside the spec's folder.
 - `code` is a short excerpt of the real source (at most 9 lines, 62 columns,
   no tabs). `highlight` marks the line that does the work.
 - Output lines that are new compared with `before` get a change highlight
   automatically; override with `"changed": [indexes]`.
-- `source` is repo-relative; `symbol` must appear in it (`check --repo`).
+- `source` is repo-relative and must resolve to a regular file inside the
+  repo (links leading outside are refused); `symbol` must appear in it
+  (`check --repo`).
 - `label` is the short name for the progress strip. `role` is one sentence.
-- Narration stays below about 2.7 words per second of `duration`.
+- Each stage lasts at least 1.5 s, and narration stays below about 2.7 words
+  per second of `duration`.
 
 ```bash
 python "$SKILL_DIR/scripts/render_reel.py" check /tmp/reel-<topic>/reel.json --repo <repo>
 ```
 
-`check` fails on values missing from the capture, a failed or mutating capture,
+`check` fails on values missing from the capture, a malformed, failed or mutating capture,
 lines that would be clipped, labels too long for the strip, missing sentence
 punctuation, narration too fast for its stage, and missing source files or
 symbols. It lists the ligature-prone sequences (`->`, `!=`, `?:`, `::`,
@@ -139,10 +166,21 @@ python "$SKILL_DIR/scripts/render_reel.py" render reel.json -o /tmp/reel-<topic>
   --repo <repo> --srt /tmp/reel-<topic>/reel.srt [--captions]
 ```
 
-`--captions` draws the narration in the frame; an MP4 export then has burned-in
+`--captions` draws the narration in its own row between the panels and the
+strip, so it never covers code or output; an MP4 export then has burned-in
 subtitles without an FFmpeg subtitle filter. The `.srt` is the soft-subtitle
-alternative. The player has Play, Previous/Next and a time slider and exposes
-the same `window.explainTrace` API as the trace player.
+alternative: cues stay inside their stage, never overlap, and `<b>`, `<font>`
+or `{\an8}` in narration are shown as text rather than read as markup. The
+player has Play, Previous/Next and a time slider and exposes the
+`window.explainTrace` contract documented at the top of
+`export_trace_video.mjs`. Source text such as `<!--` or `</script>` in a code
+excerpt is escaped in the embedded data.
+
+All helpers refuse to replace an existing output, to write two outputs to the
+same path, or to write over an input; pass `--force` to replace a regular
+file. Replacement swaps the directory entry, so another hard link to the old
+file keeps its content. Exit codes: 0 success, 1 error or failed check, 2
+usage error (and, for `fetch_kokoro.py`, no download consent).
 
 ## 4. Storyboard first, final render second
 
@@ -154,9 +192,12 @@ NODE_PATH=/path/to/visual-tools/node_modules node "$SKILL_DIR/scripts/export_tra
 ```
 
 This saves two stills per stage (input state and output state) and
-`qa.json`. The player's own checks fail the command when text is clipped,
-an element leaves the frame, zones overlap, or code text has ligatures
-enabled. Then open every still at full size and check by eye what scripts
+`qa.json` into a new folder. The player's own checks fail the command when
+text is clipped, an element leaves the frame, zones overlap, the caption
+covers content, or code text has ligatures enabled. The browser runs with the
+Chromium sandbox when the platform supports it (otherwise it warns) and
+blocks every request that is not a local file, so export only players you
+generated. Then open every still at full size and check by eye what scripts
 cannot: a missing `?`, `:` or `-`; a ligature glyph in place of `->`; a label cut
 at a hyphen; output that does not match the narration. Fix the spec, render
 again, and save a fresh storyboard folder. Only then export:
@@ -165,9 +206,10 @@ again, and save a fresh storyboard folder. Only then export:
 NODE_PATH=... node "$SKILL_DIR/scripts/export_trace_video.mjs" reel.html -o /tmp/reel-<topic>/silent.mp4
 ```
 
-Without Playwright, open the HTML player, step through each stage and take
-screenshots, or deliver the HTML player itself. State that the automated
-layout checks did not run.
+Without Playwright the exporter says so and exits 1; without FFmpeg the MP4
+export says so and exits 1. In both cases the HTML player is untouched: open it,
+step through each stage and take screenshots, or deliver the player itself.
+State that the automated layout checks did not run.
 
 ## 5. Optional voiceover and subtitles
 
@@ -176,17 +218,32 @@ Hugging Face login or network access while it speaks.
 
 | Engine | Setup | Notes |
 |---|---|---|
-| `kokoro` | Separate Python 3.10-3.13 env with `kokoro-onnx==0.6.1`; model files from `fetch_kokoro.py` | Natural voice. Weights Apache-2.0; kokoro-onnx MIT; its phonemizer and bundled espeak-ng are GPL-3.0 (installed locally, never bundled here) |
+| `kokoro` | Separate Python 3.10-3.13 env with `kokoro-onnx==0.6.1`; model files from `fetch_kokoro.py` | Natural voice. See the licence note below |
 | `say` | macOS only, built in | Clear, more synthetic voice |
 | `none` | nothing | Silent MP4 or HTML player with `.srt` or `--captions` |
 
 `--engine auto` picks Kokoro when its files and environment are ready, then
-`say`, then reports the silent fallback and exits successfully.
+`say`, then reports the silent fallback and exits successfully. Before loading
+Kokoro, `tts` checks that the files of the selected `--kokoro-variant`
+(`int8` by default, or `fp32`) are regular files with the pinned sizes and
+SHA-256 values; any mismatch is an error, never a silent fallback. All stages
+are synthesized in one process with one model load. With `say`, `[[ ]]` speech
+commands in narration are broken up so they are read, not executed.
+
+Licences: the Kokoro-82M weights are Apache-2.0 and
+[kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) is MIT. It depends on
+[phonemizer](https://pypi.org/project/phonemizer/) (GPL-3.0-or-later) and
+[espeakng-loader](https://github.com/thewh1teagle/espeakng-loader), which
+supplies the [eSpeak NG](https://github.com/espeak-ng/espeak-ng/blob/master/COPYING)
+library (GPL-3.0-or-later). You install these in your own tool environment;
+none of them are bundled with these skills.
 
 The model download needs explicit consent. Without `--yes-download` the
 helper only prints the pinned URLs, sizes and SHA-256 values. It downloads
-from one pinned GitHub release, verifies each checksum before moving the file
-into place, deletes mismatches and never overwrites a different file. Put
+from one pinned GitHub release into a unique temporary file, stops if the
+stream exceeds the pinned size, verifies size and SHA-256, and only then links
+the file into place. It never replaces an existing file, refuses symlinks, and
+reuses a file already in place only after verifying it. Put
 tools outside the target repo:
 
 ```bash
@@ -205,7 +262,9 @@ python "$SKILL_DIR/scripts/reel_audio.py" mux silent.mp4 --audio narration.wav \
 when speech would run into the next stage; it prints the duration needed.
 It writes `narration.cues.json` with the measured speech spans, and `--srt`
 times subtitles to that speech. `mux` copies the video stream, adds AAC audio
-and an optional `mov_text` subtitle track, and refuses to overwrite.
+and an optional `mov_text` subtitle track, and refuses to overwrite. FFmpeg and
+ffprobe receive absolute local paths with `-protocol_whitelist file`, so an
+input name cannot reach a network URL or another protocol.
 
 ## 6. Verify audio, and say what you cannot check
 
@@ -230,16 +289,20 @@ Use this when the user wants a visual explanation of a change, a pull request
 or a design proposal without changing their repository.
 
 - Write every output (stage runner, capture, spec, HTML, stills, MP4) to a
-  temp folder or a folder the user names outside the repo. `capture` and
-  `render --repo` refuse output paths inside the repo.
-- Do not install packages into the repo environment, edit lockfiles, create
-  branches, or leave caches. Run the code from the current checkout as is.
+  temp folder or a folder the user names outside the repo. `capture` always
+  refuses output inside the repo; `render`, `srt`, `tts` and `mux` refuse it
+  when given `--repo <repo>`, so pass it in this mode.
+- Let `capture` run the code in its scratch copy (the default). Do not install
+  packages into the repo environment, edit lockfiles, create branches, or
+  leave caches.
 - Follow the order the code actually executes. Where `ARCHITECTURE.md`, a
   README or a design doc describes a different order or a stage that no
   longer exists, the reel follows the code and the handoff records the drift.
-- Finish with `git -C <repo> status --porcelain` (and `git -C <repo> stash list`
-  if you touched git state). When both match the start, report
-  "Nothing in the repo changed." Otherwise list what changed and why.
+- Record `git -C <repo> rev-parse HEAD` and `git -C <repo> status --porcelain
+  --ignored` at the start, and compare them at the end together with the
+  capture's `repo_unchanged`. When all match, report "Nothing in the repo
+  changed." Otherwise list what changed and why. A non-git folder cannot
+  support that claim; say so.
 
 The deliverable is a standalone interactive HTML player and/or a short MP4,
 plus this handoff summary:
@@ -249,7 +312,7 @@ plus this handoff summary:
 
 Outputs: <folder>/reel.html, <folder>/reel.mp4 (<duration>, narration: <engine or none>)
 Source: <repo> @ <commit>; input: <the tiny input>; capture: <command>
-Repo status: Nothing in the repo changed (`git status --porcelain` empty before and after).
+Repo status: Nothing in the repo changed (HEAD and `git status --porcelain --ignored` identical before and after; capture repo_unchanged: true).
 
 ### Timeline
 

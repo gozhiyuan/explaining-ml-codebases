@@ -2,7 +2,7 @@
   "date": "2026-10-09",
   "unit_tests": {
     "status": "pass",
-    "count": 55,
+    "count": 80,
     "command": "python -m unittest discover -s tests -v",
     "date": "2026-12-23"
   },
@@ -148,11 +148,11 @@
       "Added render_reel.py (real-run capture, grounding/layout checks, 3-zone player), reel_audio.py (offline TTS, mux, audio checks), fetch_kokoro.py (opt-in pinned download) and storyboard stills in export_trace_video.mjs."
     ],
     "checks": [
-      "55 unit tests passed offline, including the macOS say + FFmpeg voiceover test",
-      "Synthetic 3-stage repo: capture repo_unchanged=true; check ok; 6 storyboard stills, 0 layout findings; a deliberately oversized stage name produced 4 clipping findings",
-      "Kokoro int8 (model-files-v1.1) downloaded with --yes-download, SHA-256 verified; kokoro-onnx 0.6.1 on Python 3.12 narrated 3 stages",
-      "Final MP4: h264 1280x720 + aac + mov_text, 19.00 s; mean -25.9 dB, peak -7.7 dB; 3/3 speech onsets within 0.10 s of cues",
-      "git status --porcelain of the synthetic target repo empty after the full run"
+      "80 unit tests: 79 passed offline and 1 browser storyboard test skipped without Playwright; with NODE_PATH pointing at Playwright and PLAYWRIGHT_CHANNEL=chrome it passed too",
+      "Guide example (two stages) run end to end on a synthetic repo: capture in a scratch copy, original unchanged (HEAD and status --ignored identical); check ok; 4 storyboard stills, 0 findings",
+      "Filled-panel fixture with captions: storyboard QA reported 12 clipping findings and exited 1",
+      "Kokoro int8 (model-files-v1.1) verified against pinned size and SHA-256 before loading; kokoro-onnx 0.6.1 on Python 3.12 narrated both stages in one process",
+      "Final MP4: h264 1280x720 + aac + mov_text, 15.00 s; mean -27.2 dB, peak -7.4 dB; 2/2 speech onsets aligned with their cues"
     ],
     "boundary": "Synthetic fixture only; not a fresh agent evaluation on a public repo. Narration was not listened to by the tooling; a human listen is still required."
   }

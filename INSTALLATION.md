@@ -132,9 +132,10 @@ Reel narration was tested with `kokoro-onnx==0.6.1` on Python 3.12 and the
 voice files that `scripts/fetch_kokoro.py` pins (release `model-files-v1.1`,
 SHA-256 verified; about 142 MB for the default int8 model). The helper downloads
 nothing without `--yes-download`. No API key or Hugging Face login is needed.
-Kokoro-82M weights are Apache-2.0 and kokoro-onnx is MIT; its phonemizer
-and bundled espeak-ng are GPL-3.0. They are installed in your tool environment
-and are not bundled with these skills. See
+Kokoro-82M weights are Apache-2.0 and kokoro-onnx is MIT. kokoro-onnx depends
+on phonemizer (GPL-3.0-or-later) and espeakng-loader, which supplies the eSpeak NG
+library (GPL-3.0-or-later). They are installed in your tool environment and are
+not bundled with these skills; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). See
 [video-explainer-guide.md](video-explainer-guide.md#5-optional-voiceover-and-subtitles).
 
 A missing optional tool should not fail the whole explanation. Invalid input,
