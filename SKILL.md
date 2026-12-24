@@ -441,9 +441,11 @@ essentials:
 - When motion or math is the point, animate it rather than shipping static
   slides. Three tiers share one narration and QA pipeline: (1) a reel spec
   with animated code, math and diagram beats; (2) a bespoke HTML/SVG scene on
-  the `window.explainTrace` contract (`assets/explain-trace-scene.html`);
-  (3) an existing Manim MP4 narrated from a timing spec. Every intermediate
-  number shown comes from the captured run.
+  the `window.explainTrace` contract (`assets/explain-trace-scene.html`,
+  filled only with `render_reel.py scene`, never by pasting JSON); (3) an
+  existing Manim MP4 narrated from a timing spec. Every intermediate number
+  shown comes from the captured run: `check` enforces this for tier 1, and
+  `scene` or `ground` for tiers 2 and 3.
 - Render storyboard stills and inspect them before the final render.
 - Narration is optional and local (Kokoro ONNX or the platform voice); a
   silent video with subtitles is a complete fallback. Model downloads need

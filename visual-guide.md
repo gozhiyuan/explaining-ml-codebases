@@ -297,7 +297,9 @@ at explicit timestamps with Playwright, then encodes an MP4 with FFmpeg.
 It uses system fonts, fixed dimensions, no audio, and no autoplay. It refuses
 to overwrite an existing export. `--stills-dir DIR` saves storyboard PNGs
 instead (and the player's layout checks in `qa.json`) for inspection before
-the final render. Narration and subtitles for reels are added afterwards by
+the final render. A `render_trace.py` player has no storyboard, so it gets
+three stills per frame (start, middle and end): a 10-frame trace saves 30
+PNGs. Narration and subtitles for reels are added afterwards by
 `reel_audio.py`. It currently exports discrete state changes,
 not interpolated movement; use a custom animation or Manim for continuous
 motion. Generate a static poster/keyframes with the trace renderer.

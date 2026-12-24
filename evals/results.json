@@ -146,10 +146,10 @@
     "status": "pass",
     "changes": [
       "Added render_reel.py (real-run capture, grounding/layout checks, 3-zone player), reel_audio.py (offline TTS, mux, audio checks), fetch_kokoro.py (opt-in pinned download) and storyboard stills in export_trace_video.mjs.",
-      "Animated beats: code typing/focus/token replacement, worked math (formula, values, bars, matrix, heatmap, weighted sum) and SVG diagrams as pure functions of time; every shown number must be printed in its stage block. Multi-beat storyboard QA; a bespoke-scene template (assets/explain-trace-scene.html); narration-timing/1 specs to narrate an existing MP4."
+      "Animated beats: code typing/focus/token replacement, worked math (formula, values, bars, matrix, heatmap, weighted sum) and SVG diagrams as pure functions of time; every shown number must be printed in its stage block. Multi-beat storyboard QA; a bespoke-scene template (assets/explain-trace-scene.html); narration-timing/1 specs to narrate an existing MP4. One number lexer for parsing and grounding; render_reel.py scene fills bespoke templates with escaped JSON and ground checks tier 2/3 data; QA samples between storyboard stills; --video uses the video stream length."
     ],
     "checks": [
-      "107 unit tests: 103 passed offline and 4 browser tests skipped without Playwright; with NODE_PATH pointing at Playwright and PLAYWRIGHT_CHANNEL=chrome all 107 passed",
+      "118 unit tests: 112 passed offline and 6 browser tests skipped without Playwright; with NODE_PATH pointing at Playwright and PLAYWRIGHT_CHANNEL=chrome all 118 passed",
       "Guide example (two stages) run end to end on a synthetic repo: capture in a scratch copy, original unchanged (HEAD and status --ignored identical); check ok; 4 storyboard stills, 0 findings",
       "Filled-panel fixture with captions: storyboard QA reported 12 clipping findings and exited 1",
       "Kokoro int8 (model-files-v1.1) verified against pinned size and SHA-256 before loading; kokoro-onnx 0.6.1 on Python 3.12 narrated both stages in one process",

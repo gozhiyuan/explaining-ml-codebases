@@ -28,7 +28,7 @@ lowest tier that shows the idea moving:
 | Tier | Build | Use for |
 |---|---|---|
 | 1. Animated reel | `render_reel.py` spec with `visual` beats (section 2b) | Stage-by-stage pipelines with worked math, matrices, softmax bars, flow diagrams |
-| 2. Bespoke scene | Your own standalone HTML/SVG/Canvas page that implements `window.explainTrace`; start from `assets/explain-trace-scene.html` | A transition the declarative beats cannot express |
+| 2. Bespoke scene | Your own standalone HTML/SVG/Canvas page that implements `window.explainTrace`; start from `assets/explain-trace-scene.html` and fill it with `render_reel.py scene` (section 2b) | A transition the declarative beats cannot express |
 | 3. Narrated Manim | An existing Manim MP4 plus a `narration-timing/1` spec (section 5) | Geometry and continuous math that Manim already renders |
 
 All three share the same rules: every shown value comes from a captured run,
@@ -173,47 +173,69 @@ symbols. It lists the ligature-prone sequences (`->`, `!=`, `?:`, `::`,
 
 ## 2b. Animated beats and worked math
 
-A stage may add a `visual` list with at most one `code` primitive and one
-`math` or `diagram` primitive. Every beat is timed in stage progress `p`
-(0 at the stage start, 1 at its end): `at` starts it, `span` is how long it
-takes to build (default 0.15) and `until` optionally retires it. Motion is a
-pure function of time inside `seek(t)`, so every exported frame is exact.
+A stage may add a `visual` object: an optional `code` part plus either `math`
+or `diagram`. Times are fractions of the stage (`p`, 0 at its start, 1 at its
+end) and use one vocabulary everywhere: `at` starts an item, `span` is how
+long it takes to build (default 0.15) and `until` retires it. Motion is a pure
+function of time inside `seek(t)`, so every exported frame is exact. One
+worked example:
 
 ```json
-"visual": [
-  {"type": "code", "reveal": [0, 0.1], "focus": [{"at": 0.35, "line": 4}],
-   "replace": [{"at": 0.22, "line": 3, "find": "[dot(q, k) for k in rows]", "with": "[1.0, 0.0, 1.0]"}]},
-  {"type": "math", "beats": [
+"visual": {
+  "code": {"reveal": {"at": 0, "span": 0.1}, "focus": [{"at": 0.35, "line": 4}],
+           "replace": [{"at": 0.22, "line": 3, "find": "[dot(q, k) for k in rows]", "with": "[1.0, 0.0, 1.0]"}]},
+  "math": {"beats": [
     {"kind": "formula", "text": "score_j = q0 · k_j", "at": 0.05, "until": 0.35},
     {"kind": "values", "label": "scores for q0", "text": "scores [1.0, 0.0, 1.0]", "at": 0.15, "until": 0.58},
     {"kind": "bars", "label": "softmax weights", "values": ["0.42", "0.16", "0.42"], "labels": ["the", "cat", "sat"], "at": 0.4},
     {"kind": "sum", "terms": [["0.42", "[1.0, 0.0]"], ["0.16", "[0.0, 1.0]"], ["0.42", "[1.0, 1.0]"]],
      "result": "[0.84, 0.58]", "at": 0.6, "span": 0.2}]}
-]
+}
 ```
 
-- `code`: typing reveal, a moving line highlight (`focus`) and in-place token
-  replacement (`replace`), with ligatures still disabled.
-- `math` beat kinds: `formula`, `values` (a whole captured line), `bars`,
-  `matrix`, `heatmap` and `sum` (a weighted sum built term by term). The
-  latest formula, and the shape of the latest matrix, show in the right-zone
-  callout.
-- `diagram`: SVG `nodes` (x 0-740, y 0-200; `chip`, `text` or `value`),
-  `edges` that draw themselves, `tokens` that travel between nodes, and a
-  moving node `focus`.
+The full field reference (beat kinds, matrix and heatmap fields, diagram
+nodes, edges and tokens, limits) is in `python render_reel.py --help`.
 
 **Grounding.** Print every intermediate inside the stage's block of the runner
 output, for example `print("scores", [round(s, 2) for s in scores])`. `check`
 rejects a `values` beat that is not a complete captured line, and any number
-in a formula, label, bar, cell, sum, node, token or code replacement that is
-not a number printed in that stage's block. A number printed by another stage
-does not count. Shapes count too: print `x.shape` before showing it.
+shown anywhere else (formulas, labels, bars, cells, sums, nodes, tokens, a
+declared matrix `shape`, and the numbers a code `replace` adds to its line)
+that is not printed in that stage's block. A number printed by another stage
+does not count. Numbers are read by one lexer, so `.25`, `7.`, `-0.5` and
+`1e-3` are checked like `0.42`. The callout shows a matrix shape only when the
+beat declares `"shape": "(3, 2)"`, and that shape must be printed too.
 
-Unknown primitive types or fields are errors. Spec strings are only ever
-written as text, never as markup or attributes, so `<script>`, `onload=` or
-`javascript:` in a label is shown literally. The canvas holds about 180 px of
-beats: retire earlier beats with `until`, and let the storyboard QA find
-anything that still overflows.
+Unknown fields are errors. Spec strings are only ever written as text, never
+as markup or attributes, so `<script>`, `onload=` or `javascript:` in a label
+is shown literally. The canvas holds about 180 px of beats: retire earlier
+beats with `until`, and let the storyboard QA find anything that still
+overflows.
+
+**Bespoke scenes (tier 2).** Copy `assets/explain-trace-scene.html`, change
+its drawing code, and keep its two `<script type="application/json">` blocks.
+Never paste JSON into them by hand: captured text can contain `</script>` or
+`<!--`. Fill them with
+
+```bash
+python "$SKILL_DIR/scripts/render_reel.py" scene my-scene.html -o /tmp/reel-<topic>/scene.html \
+  --data data.json --timing timing.json --capture capture.json --stage attend --repo <repo>
+```
+
+which writes the data with the same escaped serializer as the reel player,
+validates the `narration-timing/1` spec (section 5) that drives the scene's
+captions and transitions, and grounds every number in the data and narration
+strings against the named stage blocks. JSON numbers are treated as layout or
+timing; put shown values in strings. For a tier 3 timing spec, or any other
+JSON you show, run the same check alone:
+
+```bash
+python "$SKILL_DIR/scripts/render_reel.py" ground timing.json --capture capture.json --stage attend
+```
+
+`check` enforces grounding for tier 1; `scene` and `ground` enforce it for
+tiers 2 and 3. A Manim scene's own drawing code is outside these checks: keep
+its numbers in a JSON file that both the scene and `ground` read.
 
 ## 3. Three-zone layout
 
@@ -268,7 +290,9 @@ This saves stills at the player's storyboard beats into a new folder: for each
 stage the start, up to six mid-transform beats and the settled end, labelled
 `<stage> p=<progress>` in `qa.json`. A player without a storyboard gets the
 start, middle and end of each frame. The player's own checks run at every
-beat and fail the command when text is clipped, a beat runs past the canvas,
+still and at its denser `qaSamples` (every beat's start, midpoint, settle,
+retirement and fade-out, and a point between each pair), so an overlap that
+lasts a fraction of a second is caught without a still. They fail the command when text is clipped, a beat runs past the canvas,
 a diagram node leaves its canvas, an element leaves the frame, zones overlap,
 the caption covers content, or code text has ligatures enabled. A
 mid-animation overflow therefore fails even when the settled frame is clean. The browser runs with the
@@ -355,8 +379,12 @@ python "$SKILL_DIR/scripts/reel_audio.py" mux scene.mp4 --audio voice.wav --srt 
 python "$SKILL_DIR/scripts/reel_audio.py" verify scene-narrated.mp4 --cues voice.cues.json
 ```
 
-Windows must be in order without overlap; gaps stay silent. `--video` sets the
-track length from the MP4 and refuses a window that ends after it. Manim is
+Windows must be in order without overlap; gaps stay silent; nothing may end
+after 900 s. `--video` must be a regular local file with a video stream; the
+track length is that stream's duration (not the container's, which a longer
+audio track can stretch), and a window that ends after the picture is refused.
+A file ffprobe cannot read in 60 s, or one without a stream duration, is
+refused with a hint to remux it to MP4. Manim is
 not a dependency of these helpers; render the scene with your own Manim setup
 (see [visual-guide.md](visual-guide.md)).
 
