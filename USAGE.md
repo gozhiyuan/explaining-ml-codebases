@@ -172,6 +172,27 @@ custom code, not a longer version of the demonstration clips. Full videos can
 run for several minutes. Give a time budget when useful, and ask for chapters
 aligned with article sections for a long workflow or derivation.
 
+**Make a short narrated pipeline video:**
+
+```text
+Use explaining-ml-codebases to make a 30-second narrated reel of one prompt
+moving through this repo's preprocessing, model and decoding stages. Run the
+real code on one tiny input and show only captured values. Show me the
+storyboard stills first. Use offline narration if available, with subtitles.
+```
+
+**Explain a pull request or design without touching the repo:**
+
+```text
+Make a standalone HTML explainer (and a short MP4 if tools are available) of
+how this PR changes the request path. Write everything to /tmp/pr-explainer.
+Don't change the repo; follow the real execution order even where
+ARCHITECTURE.md disagrees, and give me the handoff summary.
+```
+
+See [video-explainer-guide.md](video-explainer-guide.md) for the grounding,
+storyboard and audio rules these prompts trigger.
+
 **Stage for a GitHub Pages/Jekyll site:**
 
 ```text

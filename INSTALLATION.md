@@ -91,6 +91,10 @@ STE or ELI5 helper skills are optional writing aids.
 | Docs HTML or article HTML | Python; browser/network for CDN rendering libraries | Markdown, SVG and standalone players remain readable; do not claim a verified HTML render |
 | Tests or measured examples from the source repo | That repo's dependencies, data and hardware | Retain source-based explanations and mark unexecuted tests `not run (needs X)` |
 | Snapshot MP4 | Node.js, Playwright/browser, FFmpeg with libx264 | Deliver the standalone player and SVG keyframes; report the missing MP4 |
+| Pipeline reel player and checks | Python 3.9+, standard library | Required for this output; report a blocker without Python |
+| Reel storyboard stills and MP4 | Node.js, Playwright/browser; FFmpeg for MP4 | Deliver the standalone HTML player; state that automated layout checks did not run |
+| Reel narration | Kokoro ONNX (separate Python 3.10-3.13 env, opt-in model download) or macOS `say` | Silent MP4 or HTML player with `.srt` subtitles or in-frame captions |
+| Reel muxing and audio checks | FFmpeg and ffprobe | Deliver the silent MP4 plus `narration.wav` and `.srt`; mark levels and cue timing unverified |
 | Continuous/math MP4 | Manim Community, compatible Python, Cairo/Pango, FFmpeg; LaTeX/dvisvgm when needed | Use SVG panels/player output and report the unavailable animation backend |
 | Jekyll post and asset staging | Python, a site profile | Staging works without Ruby/Jekyll; a missing profile must be created from site conventions |
 | Local Jekyll preview | Target site's Ruby, Bundler, gems and build command | Deliver the staged post/assets and mark the site build unverified |
@@ -123,6 +127,15 @@ For manual commands and upstream platform instructions, see
 [animation guide](skills/writing-ml-codebase-blogs/references/animation.md).
 Manim was tested with 0.22.0 (Python 3.11+). Scenes use original code; no GPU
 or model weights are needed for visualization.
+
+Reel narration was tested with `kokoro-onnx==0.6.1` on Python 3.12 and the
+voice files that `scripts/fetch_kokoro.py` pins (release `model-files-v1.1`,
+SHA-256 verified; about 142 MB for the default int8 model). The helper downloads
+nothing without `--yes-download`. No API key or Hugging Face login is needed.
+Kokoro-82M weights are Apache-2.0 and kokoro-onnx is MIT; its phonemizer
+and bundled espeak-ng are GPL-3.0. They are installed in your tool environment
+and are not bundled with these skills. See
+[video-explainer-guide.md](video-explainer-guide.md#5-optional-voiceover-and-subtitles).
 
 A missing optional tool should not fail the whole explanation. Invalid input,
 a missing referenced asset or an unavailable mandatory runtime still fails the

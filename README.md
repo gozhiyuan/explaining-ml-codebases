@@ -40,6 +40,10 @@ gaps without repeatedly jumping between implementation and test files.
 - **Optional explanation videos:** original Manim scenes for math, model
   architecture and complex workflows, with **3Blue1Brown-inspired visual teaching**
   when requested. Full explanations need their own storyboard and scene work.
+- **Optional narrated pipeline reels:** 15-60 s walkthroughs of one real input
+  through the pipeline, with code, captured values, source paths and a progress
+  strip. Offline voiceover and subtitles are optional. A review mode explains a
+  PR or design in a temp folder and leaves your repo unchanged.
 - **Optional blog articles:** a separate companion turns docs/evidence or source
   into narrative articles or a series, with Markdown and article HTML.
 
@@ -162,7 +166,8 @@ library**. No other skill, GPU or video stack is required. Docs/article HTML
 uses CDN rendering libraries and needs internet access.
 
 An agent can install needed tools when setup is authorized. MP4 export uses
-Playwright/FFmpeg; smooth mathematical scenes use optional Manim and its
+Playwright/FFmpeg; reel narration uses local Kokoro ONNX (opt-in, checksum-pinned
+download) or the macOS voice, with silent video plus subtitles as the fallback; smooth mathematical scenes use optional Manim and its
 platform dependencies. Missing video tools fall back to SVG/player output;
 missing repo test dependencies are reported as `not run`. A missing mandatory
 runtime or asset is reported as a blocker for that output. See
@@ -183,6 +188,7 @@ even when the presentation changes.
 - [Prompts and modes](USAGE.md): docs, articles, series and generic publishing.
 - [Installation](INSTALLATION.md): agent-assisted setup, updates and optional tools.
 - [Visual guide](visual-guide.md): figure selection, animation and rendering checks.
+- [Pipeline reels and review explainers](video-explainer-guide.md): real-run grounding, storyboard QA, voiceover and handoff.
 - [Core instructions](SKILL.md) · [Blog companion](skills/writing-ml-codebase-blogs/SKILL.md).
 
 MIT; see [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md).

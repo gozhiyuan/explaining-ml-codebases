@@ -2,9 +2,9 @@
   "date": "2026-10-09",
   "unit_tests": {
     "status": "pass",
-    "count": 23,
+    "count": 55,
     "command": "python -m unittest discover -s tests -v",
-    "date": "2026-10-13"
+    "date": "2026-12-23"
   },
   "skills": {
     "core": "quick_validate passed",
@@ -140,5 +140,20 @@
       "HTML regenerated; index payload contains grouped SVG and no class diagram"
     ],
     "boundary": "Editorial guidance and structural regression checks; not a fresh independent agent writing evaluation."
+  },
+  "pipeline_reel_update": {
+    "date": "2026-12-23",
+    "status": "pass",
+    "changes": [
+      "Added render_reel.py (real-run capture, grounding/layout checks, 3-zone player), reel_audio.py (offline TTS, mux, audio checks), fetch_kokoro.py (opt-in pinned download) and storyboard stills in export_trace_video.mjs."
+    ],
+    "checks": [
+      "55 unit tests passed offline, including the macOS say + FFmpeg voiceover test",
+      "Synthetic 3-stage repo: capture repo_unchanged=true; check ok; 6 storyboard stills, 0 layout findings; a deliberately oversized stage name produced 4 clipping findings",
+      "Kokoro int8 (model-files-v1.1) downloaded with --yes-download, SHA-256 verified; kokoro-onnx 0.6.1 on Python 3.12 narrated 3 stages",
+      "Final MP4: h264 1280x720 + aac + mov_text, 19.00 s; mean -25.9 dB, peak -7.7 dB; 3/3 speech onsets within 0.10 s of cues",
+      "git status --porcelain of the synthetic target repo empty after the full run"
+    ],
+    "boundary": "Synthetic fixture only; not a fresh agent evaluation on a public repo. Narration was not listened to by the tooling; a human listen is still required."
   }
 }

@@ -1,6 +1,6 @@
 ---
 name: explaining-ml-codebases
-description: Explain, document, or refresh ML and AI codebases from source, including training, inference, serving, data pipelines, models, kernels, and agents. Produce simple or deep Markdown with code paths, tensor shapes, running examples, tests, and optional HTML. Choose source-grounded figures and selective state animations when they clarify the explanation. Use for repo walkthroughs and onboarding documents; answer isolated function questions directly. Blog narration and site-specific publishing are separate workflows.
+description: Explain, document, or refresh ML and AI codebases from source, including training, inference, serving, data pipelines, models, kernels, and agents. Produce simple or deep Markdown with code paths, tensor shapes, running examples, tests, and optional HTML. Choose source-grounded figures and selective state animations when they clarify the explanation. Make short narrated pipeline videos from one real run, and standalone explainers for code reviews or design discussions without changing the repo. Use for repo walkthroughs and onboarding documents; answer isolated function questions directly. Blog narration and site-specific publishing are separate workflows.
 ---
 
 # Explaining ML Codebases
@@ -59,6 +59,7 @@ and actually executed; missing mandatory runtimes/assets block that helper.
 - "Walk me through this FastAPI model service / this JAX trainer / this CUDA kernel / this recommender."
 - "Improve / fix / refresh the explain docs in `docs/explain/`." Use **Revise mode**.
 - "Explain the <model family> architecture in this repo." Write an architecture card (`arch-<family>.md`). If a doc set exists, add the card to it and link it from the doc map.
+- "Make a 30-second video of how one input moves through this pipeline", or "a visual explainer for this PR / design discussion, don't touch my repo." Use **Pipeline reel and review mode**.
 
 Not for: one-line questions about a single function (answer directly), or
 non-ML repos (the archetype and stage playbooks will not fit).
@@ -427,6 +428,24 @@ tool, read `window.explainDiagramErrors` on each doc. It must be 0. Fix the
 markdown, render again, and recheck. Test video/iframe playback and media
 loading after moving the HTML and its asset folder to a separate directory.
 
+### Pipeline reel and review mode (only when the user asks)
+
+A short narrated video or standalone HTML explainer of one input moving
+through the pipeline, for onboarding, code reviews and design discussions.
+Read [video-explainer-guide.md](video-explainer-guide.md) and follow it. The
+essentials:
+
+- Every value on screen comes from one real run of the repo's code on a tiny
+  input (`render_reel.py capture`), never from invented pseudo-output.
+- Render storyboard stills and inspect them before the final render.
+- Narration is optional and local (Kokoro ONNX or the platform voice); a
+  silent video with subtitles is a complete fallback. Model downloads need
+  explicit consent. You cannot hear audio: report the level and timing checks,
+  then ask the user for a quick listen.
+- Review mode writes only to a temp or named folder outside the repo, follows
+  real execution order over stale docs, verifies `git status`, reports
+  "Nothing in the repo changed", and ends with the handoff summary template.
+
 ## Quick reference: what every step section must contain
 
 | Element | `simple` | `deep` |
@@ -508,9 +527,11 @@ adds to this map. A data type adds its layout rules
 ## Additional resources
 
 - [visual-guide.md](visual-guide.md): automatic visual selection, design, trace player, optional video, and render checks.
+- [video-explainer-guide.md](video-explainer-guide.md): narrated pipeline reels, storyboard QA, offline voiceover, audio checks, review-mode handoff.
 - [evidence-guide.md](evidence-guide.md): preserve facts and running-example provenance for revision or companion workflows.
 - `scripts/render_trace.py`: standalone HTML state player and SVG keyframes.
-- `scripts/export_trace_video.mjs`: optional Playwright/FFmpeg MP4 export.
+- `scripts/export_trace_video.mjs`: optional Playwright/FFmpeg MP4 export and storyboard stills.
+- `scripts/render_reel.py`, `scripts/reel_audio.py`, `scripts/fetch_kokoro.py`: pipeline reel capture/render, optional narration and audio checks, opt-in voice download.
 - `scripts/collect_evidence.py`: consolidate writer facts before cleanup.
 
 - [ml-archetypes.md](ml-archetypes.md): 18 repo types (A-R), detection signals, components each must cover.

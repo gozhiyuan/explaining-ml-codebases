@@ -388,6 +388,11 @@ node "$S/export_trace_video.mjs" /tmp/cache-player.html -o /tmp/cache-trace.mp4
 # Optional original smooth mathematical scene, with editable source and poster
 python "$S/render_manim.py" "$S/../assets/manim-attention.json" \
   -o /tmp/attention.mp4 --python /path/to/manim-env/bin/python
+
+# Optional narrated pipeline reel from one real run (see video-explainer-guide.md)
+python "$S/render_reel.py" capture --repo . --out /tmp/reel/capture.json -- python /tmp/reel/run_stages.py
+python "$S/render_reel.py" render /tmp/reel/reel.json -o /tmp/reel/reel.html --repo . --srt /tmp/reel/reel.srt
+node "$S/export_trace_video.mjs" /tmp/reel/reel.html --stills-dir /tmp/reel/storyboard
 ```
 
 ## Limits
@@ -422,6 +427,7 @@ doc-templates.md      index and sub-doc templates, step shape, diagrams, content
 writing-modes.md      simple (ELI5) and deep (STE-style) writing rules
 agent-prompts.md      writer, reviser, test-mapper, and fact-checker prompts
 visual-guide.md       figure selection, styling, players, video, render checks
+video-explainer-guide.md  narrated pipeline reels and non-destructive review explainers
 evidence-guide.md     persistent source facts and example provenance
 assets/prefix-cache-trace.json  illustrative visual starter
 scripts/scan_ml_repo.py       recon: repo type, entry points, key classes, tests
@@ -429,7 +435,10 @@ scripts/scan_extras.py        recon pass 2: notebooks, non-Python code, SQL/dbt,
 scripts/check_explain_doc.py  validator for a doc set
 scripts/render_html.py        HTML reading view with portable media packaging
 scripts/render_trace.py       standalone state player and SVG keyframes
-scripts/export_trace_video.mjs optional MP4 export
+scripts/export_trace_video.mjs optional MP4 export and storyboard stills with layout checks
+scripts/render_reel.py        real-run capture, checks and 3-zone player for pipeline reels
+scripts/reel_audio.py         optional offline narration, muxing and audio level/cue checks
+scripts/fetch_kokoro.py       opt-in, checksum-pinned download of Kokoro voice files
 scripts/collect_evidence.py   persistent evidence consolidation
 scripts/render_manim.py       original optional Manim scenes and numerical metadata
 scripts/install_skills.py     install core/blog independently or package a release ZIP
@@ -437,6 +446,7 @@ skills/writing-ml-codebase-blogs/  narrative workflow and GitHub Pages adapter
 evals/                       pinned public cases, protocol, recorded results
 examples/                    source-grounded docs/articles and editable visuals
 tests/test_visual_outputs.py portable export and evidence checks
+tests/test_reel.py           offline reel, subtitle, audio-fallback and download checks
 ```
 
 ## Acknowledgments
